@@ -2,12 +2,14 @@
 """
 Render the PBI webinar dashboard from the newest snapshot in data/.
 
-Self-contained output: fonts and every ad creative are inlined, so the file works
-offline, survives Meta's signed-CDN links expiring, and can be published as-is.
+Output is index.html plus a creatives/ folder beside it. Each ad creative is downloaded
+once, downscaled, and kept as its own small JPEG, so the page survives Meta's signed-CDN
+links expiring; the page refers to them by relative path and the browser fetches only
+the ones on screen.
 
-Each creative is inlined exactly once into a JS map and hydrated into the cards,
-table rows and lightbox on load. Inlining per element instead would repeat the same
-base64 three times per ad, across two windows.
+Until 2026-11-15 every creative was inlined into the HTML as base64. That was 2.7 MB
+when the program had 80 ads; "Since launch" now lists 1,129, and the page had grown to
+37 MB, all of it parsed before the first number could paint.
 
     python3 build.py                 # newest snapshot
     python3 build.py data/2026-08-13T14_webinar_snapshot.json
@@ -17,9 +19,11 @@ import base64
 import hashlib
 import html
 import json
+import shutil
 import subprocess
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +31,13 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "creative-cache"
+# What the page actually links to: only the creatives this build references, copied out
+# of the cache, so the published folder does not carry every image ever downloaded.
+CREATIVES = HERE / "creatives"
+
+# Rows of "Every ad" shown before the fold. The rest stay in the page, hidden, one click
+# away; their thumbnails are not fetched until then.
+ROWS_SHOWN = 50
 
 # A local fonts/ wins so the deploy checkout is self-contained; in the workspace the
 # shared folder is used instead and there is nothing to keep in sync. Missing fonts
@@ -115,13 +126,6 @@ def thin(ad):
     return ad["spend"] < THIN_SPEND or ad["link_clicks"] < THIN_LINK_CLICKS
 
 
-def font_uri(name):
-    p = FONTS / name
-    if not p.exists():
-        return None
-    return "data:font/woff2;base64," + base64.b64encode(p.read_bytes()).decode("ascii")
-
-
 def cache_key(url):
     """Identity of a creative, stable across pulls.
 
@@ -144,13 +148,14 @@ def cache_key(url):
     return f"{p.scheme}://{p.netloc}{p.path}"
 
 
-def creative_uri(url):
+def creative_file(url):
+    """The cached, downscaled JPEG for one creative URL, or None. Downloads on a miss."""
     if not url:
         return None
     CACHE.mkdir(exist_ok=True)
     dst = CACHE / (hashlib.sha1(cache_key(url).encode()).hexdigest()[:16] + ".jpg")
     if not dst.exists():
-        raw = dst.with_suffix(".raw")
+        raw = dst.with_suffix(f".{hashlib.sha1(url.encode()).hexdigest()[:8]}.raw")
         try:
             # -L matters: a video ad's poster is served from facebook.com/ads/image/?d=...,
             # which 302s to the CDN. Without it every video silently lost its still and
@@ -166,7 +171,34 @@ def creative_uri(url):
             return None
         finally:
             raw.unlink(missing_ok=True)
-    return "data:image/jpeg;base64," + base64.b64encode(dst.read_bytes()).decode("ascii")
+    return dst
+
+
+def creative_paths(cr_raw):
+    """{ad_id: "creatives/<hash>.jpg"} for every ad whose creative could be had.
+
+    Downloads run eight at a time (a first build of 1,100 ads one by one took minutes),
+    then the referenced files are copied beside the page and anything left over from an
+    earlier build is removed.
+    """
+    urls = {ad_id: c.get("image_url") for ad_id, c in cr_raw.items()}
+    with ThreadPoolExecutor(8) as ex:
+        files = dict(zip(urls, ex.map(creative_file, urls.values())))
+
+    CREATIVES.mkdir(exist_ok=True)
+    wanted, out = set(), {}
+    for ad_id, f in files.items():
+        if not f:
+            continue
+        wanted.add(f.name)
+        dst = CREATIVES / f.name
+        if not dst.exists():
+            shutil.copyfile(f, dst)
+        out[ad_id] = f"creatives/{f.name}"
+    for old in CREATIVES.glob("*.jpg"):
+        if old.name not in wanted:
+            old.unlink()
+    return out
 
 
 def money(v, dp=2):
@@ -190,6 +222,12 @@ def fmt_day(iso):
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     return f"{months[int(mo) - 1]} {int(d)}, {y}"
+
+
+def day_list(days):
+    """'Nov 14 and Nov 15' from ISO dates."""
+    names = [fmt_day(d).split(",")[0] for d in days]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
 def fmt_stamp(iso, abbrev=""):
@@ -222,7 +260,7 @@ def stat_block(a, big=False):
 def featured_card(a, i, cr):
     fmt = a.get("format", "IMAGE")
     has = bool(cr.get(a["ad_id"], {}).get("thumb"))
-    img = (f'<img data-cr="{e(a["ad_id"])}" alt="">' if has
+    img = (f'<img data-cr="{e(a["ad_id"])}" alt="" loading="lazy" decoding="async">' if has
            else '<span class="card-missing">creative unavailable</span>')
     play = '<span class="play" aria-hidden="true"></span>' if fmt == "VIDEO" else ""
     chips = '<span class="chip chip-thin">thin data</span>' if a["thin"] else ""
@@ -248,7 +286,8 @@ def thumb_button(a, cr):
         v = ' data-video="1"' if a.get("format") == "VIDEO" else ""
         return (f'<button class="thumb" data-ad="{e(a["ad_id"])}"{v} '
                 f'aria-label="Open creative for {e(a["ad_name"])}">'
-                f'<img data-cr="{e(a["ad_id"])}" alt=""></button>')
+                f'<img data-cr="{e(a["ad_id"])}" alt="" loading="lazy" decoding="async">'
+                f'</button>')
     return '<span class="thumb thumb-missing" aria-hidden="true"></span>'
 
 
@@ -366,55 +405,58 @@ def daily_chart(daily, key, label, unit, series_class):
       </figure>"""
 
 
-def swatches():
-    """The brand palette, with Pantone pairings, as the report's colophon. It doubles as
-    the legend for how colour is used above."""
-    rows = [
-        ("Onyx", "onyx", "419 C", "Ground"),
-        ("Orange", "orange", "172 C", "Leads"),
-        ("Burgundy", "burgundy", "4074 C", "Blended"),
-        ("Slate", "slate", "3262 C", "Video"),
-        ("Citron", "citron", "396 C", "Thin data"),
-        ("Orchid", "orchid", "2067 C", "Accent"),
-        ("Livid Grey", "livid", "649 C", "Surface"),
-    ]
-    return "".join(f"""
-      <div class="sw">
-        <span class="sw-chip" style="background:{BRAND[k]}"></span>
-        <span class="sw-name">{name}</span>
-        <span class="sw-pms">Pantone {pms}</span>
-        <span class="sw-use">{use}</span>
-      </div>""" for name, k, pms, use in rows)
+def summary_box(flag, title, blurb, cells, note, extra_class="", box_id="", prev=None):
+    """One scoreboard: the headline count and the five figures it is read against.
+    Today and the weekly summary are the same object with different bounds, so they share
+    this renderer rather than drifting apart.
 
+    `prev` is (label, [six values]): the same six figures for the period before, printed
+    under each card so the number has something to be read against.
+    """
+    def under(i):
+        if not prev or prev[1][i] is None:
+            return ""
+        return f'<p class="prevline">{e(prev[0])}: <b>{e(prev[1][i])}</b></p>'
 
-def summary_box(flag, title, blurb, cells, note, extra_class="", box_id=""):
-    """One blended-registrations panel. Today and the weekly summary are the same object
-    with different bounds, so they share this renderer rather than drifting apart."""
     hero = cells[0]
     rest = "".join(f"""
         <div class="tcell">
           <p class="tcell-label">{e(label)}</p>
           <p class="tcell-value">{e(value)}</p>
-          <p class="tcell-def">{e(defn)}</p>
-        </div>""" for label, value, defn in cells[1:])
+          <p class="tcell-def">{e(defn)}</p>{under(i + 1)}
+        </div>""" for i, (label, value, defn) in enumerate(cells[1:]))
 
     return f"""
   <section class="today {extra_class}" id="{box_id}">
     <div class="today-head">
-      <span class="today-flag">{flag}</span>
       <h2>{e(title)}</h2>
+      <span class="today-flag">{flag}</span>
       <p>{blurb}</p>
     </div>
     <div class="today-body">
       <div class="thero">
         <p class="thero-value">{hero[1]}</p>
         <p class="thero-label">{e(hero[0])}</p>
-        <p class="thero-def">{e(hero[2])}</p>
+        <p class="thero-def">{e(hero[2])}</p>{under(0)}
       </div>
       <div class="tgrid">{rest}</div>
     </div>
     <p class="tnote">{note}</p>
   </section>"""
+
+
+def six(b):
+    """The six scoreboard figures of a period, formatted, for a comparison line."""
+    if not b:
+        return None
+    return [
+        n(b["leads"]) if b.get("leads") is not None else None,
+        money(b["cost_per_lead"]) if b.get("cost_per_lead") else None,
+        n(b["link_clicks"]),
+        money(b["cost_per_link_click"]) if b.get("cost_per_link_click") else None,
+        money(b["spend"]),
+        pct(b["conv_rate"]) if b.get("conv_rate") else None,
+    ]
 
 
 def reg_sub(ghl, form):
@@ -444,7 +486,7 @@ def blended_cells(leads, cost_per_lead, link_clicks, cost_per_click, spend, conv
     ]
 
 
-def today_html(t):
+def today_html(t, yesterday=None):
     """Today's box. Outside the window tabs because it is always today, whichever tab is
     showing, and set apart because it is the figure the day is steered on."""
     if not t:
@@ -458,24 +500,20 @@ def today_html(t):
                           t.get("ghl_optins"))
 
     mp, hy = t.get("meta_page_optin", 0), t.get("hyros_leads")
-    note = ('Registrations are two halves added together, each counted where it lives: '
-            'people who opted in on the webinar funnel page, read straight from '
-            '<b>GoHighLevel</b> (Control and Variant forms, each person once), plus people '
-            'who registered on Meta\'s <b>instant form</b> without ever leaving Facebook, '
-            'read from Meta. Spend and link clicks are Meta\'s. The day runs on the ad '
-            'account\'s own clock, Pacific time.'
-            '<br><br>'
-            f'<b>Cross-checks for today.</b> <span id="today-meta">Hyros counts '
+    note = (f'<b>Cross-checks for today.</b> <span id="today-meta">Hyros counts '
             f'{"—" if hy is None else n(hy)}; Meta\'s pixel counts {n(mp)} funnel opt-ins.'
             '</span> Neither is the headline. Meta\'s pixel conversions arrive over the '
-            'following hours, so it reads low early in the day. The creative rankings below '
-            'still use Hyros, which credits each registration to the ad that drove it.')
+            'following hours, so it reads low early in the day. The day runs on the ad '
+            'account\'s own clock, Pacific time, and today is still running, so the costs '
+            'move through the day.')
 
+    y = six(yesterday)
     return summary_box(f'Today · {fmt_day(t["date"])}',
-                       "Webinar registrations",
+                       "Today so far",
                        "Everyone who registered today, from the ads, against today\'s ad "
-                       "spend. This is the number to steer on.",
-                       cells, note, "", "box-today")
+                       "spend. This is the number to steer on. Yesterday is the full day.",
+                       cells, note, "", "box-today",
+                       ("Yesterday", y) if y else None)
 
 
 def fmt_dt(iso, abbrev=""):
@@ -488,7 +526,7 @@ def fmt_dt(iso, abbrev=""):
     return f"{dt.strftime('%a')} {mon} {dt.day}, {hour}:{dt.minute:02d} {ampm} {abbrev}".strip()
 
 
-def week_html(w):
+def week_html(w, last=None):
     """The noon-Central Monday cycle, in the same format as today."""
     if not w:
         return ""
@@ -526,9 +564,47 @@ def week_html(w):
         note = (f'A complete cycle: {w["total_hours"]} hours, '
                 f'{fmt_dt(w["opened"], tz)} to {fmt_dt(w["closed"], tz)}. ' + src)
 
+    if w.get("estimated_days"):
+        note += (' <span class="tflag tflag-warn">Estimate</span> Meta\'s hourly figures '
+                 f'came back short for {day_list(w["estimated_days"])}, '
+                 'a day this cycle starts or ends partway through, so that day\'s spend and '
+                 'link clicks are split by the share of its hours inside the cycle.')
+    elif w.get("patched_days"):
+        note += (' Meta\'s hourly figures came back short for '
+                 f'{day_list(w["patched_days"])}; those days sit wholly '
+                 'inside this cycle, so their day totals from Meta are used and nothing is '
+                 'estimated.')
+
+    lw = six(last)
     return summary_box(f'Weekly summary · {span}',
-                       "Webinar registrations", blurb, cells, note,
-                       "week" + (" week-open" if w["closing_now"] else ""), "box-week")
+                       "This week", blurb, cells, note,
+                       "week" + (" week-open" if w["closing_now"] else ""), "box-week",
+                       ("Last week, full", lw) if lw else None)
+
+
+def pace_html(w, target):
+    """Spend against the weekly target, with how much of the week has gone: the bar in
+    the header. Absent when the snapshot carries no target or no open cycle."""
+    if not w or not target:
+        return ""
+    spend = w.get("spend") or 0
+    share = spend / target * 100
+    gone = (w["elapsed_hours"] / w["total_hours"] * 100) if w.get("total_hours") else 0
+    return f"""
+      <div class="pace" id="pace" data-target="{target:.0f}">
+        <div class="pace-top">
+          <span class="pace-big" id="pace-spend">{money(spend, 0)}</span>
+          <span class="pace-of">spent of {money(target, 0)} this week</span>
+        </div>
+        <div class="pace-bar" aria-hidden="true">
+          <span class="pace-fill" id="pace-fill" style="width:{min(share, 100):.1f}%"></span>
+          <span class="pace-tick" id="pace-tick" style="left:{min(gone, 100):.1f}%"></span>
+        </div>
+        <p class="pace-note">
+          <span><i style="background:var(--orange)"></i><span id="pace-pct">{share:.0f}% of the weekly budget</span></span>
+          <span><i style="background:var(--teal)"></i><span id="pace-time">{gone:.0f}% of the week gone</span></span>
+        </p>
+      </div>"""
 
 
 def prev_weeks_html(weeks):
@@ -640,7 +716,7 @@ def window_html(key, w, cr, active):
     # ranked on, and 64 rows of bare numerals hide where the mass actually sits.
     top_leads = max((a["leads"] for a in ads), default=0) or 1
     table_rows = "".join(f"""
-      <tr data-key="{e(a['ad_id'])}"{' class="zero"' if not a['leads'] else ''}>
+      <tr data-key="{e(a['ad_id'])}"{' class="zero"' if not a['leads'] else ''}{' hidden' if i >= ROWS_SHOWN else ''}>
         <td class="cell-thumb">{thumb_button(a, cr)}</td>
         <td class="name" title="{e(a['ad_name'])}">
           <span class="ad-name">{e(short_name(a['ad_name']))}<span class="fmt fmt-{a.get('format','IMAGE').lower()}">{'Video' if a.get('format') == 'VIDEO' else 'Image'}</span></span>
@@ -654,7 +730,7 @@ def window_html(key, w, cr, active):
         <td class="num">{n(a['link_clicks'])}</td>
         <td class="num">{money(a['cost_per_link_click'])}</td>
         <td class="num">{money(a['spend'])}</td>
-      </tr>""" for a in ads)
+      </tr>""" for i, a in enumerate(ads))
 
     lead_ads = sum(1 for a in ads if a["leads"])
     zero_spend = money(sum(a["spend"] for a in ads if not a["leads"]))
@@ -667,8 +743,8 @@ def window_html(key, w, cr, active):
     <section>
       <div class="sec-head">
         <h2>Day by day</h2>
-        <p>Spend and leads per day. The final day is partial: it runs to the moment of the
-           pull, on the ad account's Los Angeles clock.</p>
+        <p>Spend and registrations per day. The final day is partial: it runs to the
+           moment of the pull, on the ad account's Los Angeles clock.</p>
       </div>
       <div class="days" id="days-{key}">{days}</div>
     </section>
@@ -700,19 +776,20 @@ def window_html(key, w, cr, active):
             <th class="l"></th><th class="l">Ad</th><th>Registrations</th><th>Cost / reg.</th>
             <th>Link clicks</th><th>Cost / link click</th><th>Spent</th>
           </tr></thead>
-          <tbody id="ads-{key}">{table_rows}</tbody>
+          <tbody id="ads-{key}" class="foldable">{table_rows}</tbody>
         </table>
+        <div class="more-rows" hidden><button type="button" data-more="ads-{key}"></button></div>
       </div>
     </section>
 
-    <div class="method">
-      <h3>Method</h3>
+    <details class="fold method">
+      <summary>Method for this window</summary>
       <ul>
         <li><b>Window.</b> {e(w['note'])} {fmt_day(w['since'])} to {fmt_day(w['until'])},
             {w['days']} days.</li>
         <li><b>Reconciliation.</b> {recon_line(w['reconciliation'])}</li>
       </ul>
-    </div>
+    </details>
   </div>"""
 
 
@@ -731,10 +808,9 @@ def build(snap):
     m = snap["meta"]
     cr_raw = snap["creatives"]
 
-    # Download and downscale each creative once, keyed by ad, shared by both windows.
-    cr = {}
-    for ad_id, c in cr_raw.items():
-        cr[ad_id] = {**c, "thumb": creative_uri(c.get("image_url"))}
+    # Download and downscale each creative once, keyed by ad, shared by every window.
+    paths = creative_paths(cr_raw)
+    cr = {ad_id: {**c, "thumb": paths.get(ad_id)} for ad_id, c in cr_raw.items()}
 
     # Shortest first, so the tabs read as a widening lens rather than an arbitrary set.
     order = [k for k in ("3d", "7d", "launch") if k in snap["windows"]] \
@@ -752,6 +828,18 @@ def build(snap):
         for a in snap["windows"][k]["ads"]:
             seen.setdefault(a["ad_id"], {})[k] = a
 
+    # Ad copy is stored once and referenced by index: a few dozen distinct texts run
+    # under a thousand ads, and repeating each per ad was 1.5 MB of the page.
+    copy_ix, copy = {}, []
+
+    def intern(text):
+        if not text:
+            return None
+        if text not in copy_ix:
+            copy_ix[text] = len(copy)
+            copy.append(text)
+        return copy_ix[text]
+
     payload = {}
     for ad_id, per_win in seen.items():
         c = cr.get(ad_id, {})
@@ -761,7 +849,7 @@ def build(snap):
             "campaign": any_ad["campaign_name"],
             "format": any_ad.get("format", "IMAGE"),
             "permalink": c.get("permalink"),
-            "headline": c.get("headline"), "body": c.get("body"),
+            "h": intern(c.get("headline")), "b": intern(c.get("body")),
             "stats": {k: [
                 ["Registrations", n(a["leads"])],
                 ["Cost per registration", money(a["cost_per_lead"])],
@@ -774,30 +862,23 @@ def build(snap):
 
     thumbs = {ad_id: c["thumb"] for ad_id, c in cr.items() if c.get("thumb")}
 
-    pf, ws = font_uri("playfair-subset.woff2"), font_uri("worksans-subset.woff2")
-    faces = ""
-    if pf:
-        faces += ("@font-face{font-family:'Playfair PBI';src:url(%s) format('woff2');"
-                  "font-weight:400 900;font-display:swap}" % pf)
-    if ws:
-        faces += ("@font-face{font-family:'Work Sans PBI';src:url(%s) format('woff2');"
-                  "font-weight:300 800;font-display:swap}" % ws)
-
     live = [c for c in m["campaigns_matched"] if c["status"] == "ACTIVE"]
 
+    prev = snap.get("prev_weeks") or []
     return PAGE.format(
-        faces=faces,
-        onyx=BRAND["onyx"], orange=BRAND["orange"], burgundy=BRAND["burgundy"],
-        orchid=BRAND["orchid"], slate=BRAND["slate"], citron=BRAND["citron"],
-        livid=BRAND["livid"],
+        css=(HERE / "theme.css").read_text(),
+        pace=pace_html(snap.get("week"), m.get("weekly_target")),
+        rows_shown=ROWS_SHOWN,
+        copy=json.dumps(copy, separators=(",", ":")),
         title=f"Weekly Webinar Performance — {m['short_name']}",
         client=e(m["client"]), account=e(m["account_label"]), account_id=e(m["account_id"]),
         stamp=e(fmt_stamp(m["pulled_at"], m.get("timezone_abbrev", ""))),
         live_count=len(live), matched=len(m["campaigns_matched"]),
         tabs=tabs, windows=wins,
-        today=(today_html(snap.get("today")) + week_html(snap.get("week"))
+        today=(today_html(snap.get("today"), snap.get("yesterday"))
+               + week_html(snap.get("week"), prev[0] if prev else None)
                + prev_weeks_html(snap.get("prev_weeks"))),
-        logomark=lockup(), swatches=swatches(),
+        logomark=lockup(),
         thin_spend=money(THIN_SPEND, 0), thin_clicks=THIN_LINK_CLICKS,
         featured_n=FEATURED,
         payload=json.dumps(payload, separators=(",", ":")),
@@ -838,757 +919,33 @@ PAGE = """<!doctype html>
 <meta name="robots" content="noindex, nofollow, noarchive, noimageindex">
 <title>{title}</title>
 <style>
-{faces}
-:root {{
-  /* PBI Brand Standards v1.0 (2023), verbatim */
-  --onyx: {onyx};
-  --burgundy: {burgundy};
-  --orchid: {orchid};
-  --slate: {slate};
-  --citron: {citron};
-  --brand-orange: {orange};
-  --livid: {livid};
-
-  --accent: {orange};
-  --accent-ink: #B8330F;
-  --video: #0F8F86;      /* Slate, darkened for text contrast on white */
-  --ground: #F7F5F4;
-  --surface: #FFFFFF;
-  --sunk: #EFECEA;
-  --rule: #E1DCD9;
-  --rule-soft: #EDE9E7;
-  --ink: #211E1D;
-  --ink-2: #57504C;
-  --ink-3: #8A817C;
-  --band: {onyx};
-  --band-ink: #FFFFFF;
-  --band-ink-2: #B9B2AE;
-  --watch: #8A6A00;
-  --shadow: 0 1px 2px rgba(33,30,29,.06), 0 8px 24px -12px rgba(33,30,29,.18);
-}}
-@media (prefers-color-scheme: dark) {{
-  :root {{
-    --ground: #171514; --surface: #201D1C; --sunk: #2A2624; --rule: #37312E;
-    --rule-soft: #2C2725; --ink: #F2EDEB; --ink-2: #BDB4AF; --ink-3: #8B817C;
-    --accent: #FF6E4C; --accent-ink: #FF8A6B; --band: #100E0D; --band-ink: #F7F3F1;
-    --band-ink-2: #9A918C; --watch: {citron}; --video: {slate};
-    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px -12px rgba(0,0,0,.6);
-  }}
-}}
-:root[data-theme="dark"] {{
-  --ground: #171514; --surface: #201D1C; --sunk: #2A2624; --rule: #37312E;
-  --rule-soft: #2C2725; --ink: #F2EDEB; --ink-2: #BDB4AF; --ink-3: #8B817C;
-  --accent: #FF6E4C; --accent-ink: #FF8A6B; --band: #100E0D; --band-ink: #F7F3F1;
-  --band-ink-2: #9A918C; --watch: {citron}; --video: {slate};
-  --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px -12px rgba(0,0,0,.6);
-}}
-:root[data-theme="light"] {{
-  --ground: #F7F5F4; --surface: #FFFFFF; --sunk: #EFECEA; --rule: #E1DCD9;
-  --rule-soft: #EDE9E7; --ink: #211E1D; --ink-2: #57504C; --ink-3: #8A817C;
-  --accent: {orange}; --accent-ink: #B8330F; --band: {onyx}; --band-ink: #FFFFFF;
-  --band-ink-2: #B9B2AE; --watch: #8A6A00;
-  --shadow: 0 1px 2px rgba(33,30,29,.06), 0 8px 24px -12px rgba(33,30,29,.18);
-}}
-
-* {{ box-sizing: border-box; }}
-body {{
-  margin: 0; background: var(--ground); color: var(--ink);
-  font-family: 'Work Sans PBI', 'Helvetica Neue', Arial, sans-serif;
-  font-size: 15px; line-height: 1.55; -webkit-font-smoothing: antialiased;
-}}
-.wrap {{ max-width: 1180px; margin: 0 auto; padding: 0 22px 72px; }}
-h2 {{
-  font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: 26px; line-height: 1.15; margin: 0; text-wrap: balance;
-}}
-.num, .kpi-value, table td.num, .stat b, .day-spend {{ font-variant-numeric: tabular-nums; }}
-
-/* ---------- masthead ---------- */
-/* Onyx ground with a burgundy cast: both are approved background colorways, and the
-   pair gives the band depth without introducing a colour the brand does not own. */
-.band {{
-  background:
-    radial-gradient(120% 150% at 88% -20%, color-mix(in srgb, var(--burgundy) 60%, transparent) 0%, transparent 62%),
-    linear-gradient(180deg, color-mix(in srgb, var(--onyx) 92%, #000) 0%, var(--band) 100%);
-  color: var(--band-ink); padding: 30px 0 40px; position: relative; overflow: hidden;
-}}
-/* The full palette as a hairline across the very top of the page. It sits above the
-   band rather than below it, where the hero panel tucks up and would cover it. */
-.band::before {{
-  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 4px; z-index: 2;
-  background: linear-gradient(90deg,
-    var(--brand-orange) 0 28%, var(--burgundy) 28% 46%, var(--orchid) 46% 60%,
-    var(--slate) 60% 76%, var(--citron) 76% 88%, var(--livid) 88% 100%);
-}}
-.band .wrap {{ padding-bottom: 0; position: relative; z-index: 1; }}
-
-.lockup {{ display: flex; align-items: center; gap: 18px; margin: 0 0 26px; flex-wrap: wrap; }}
-/* PBI's own lockup, at its native 1.81:1. The reversed cut carries the dark masthead;
-   the dark cut is swapped in for print, where the ground becomes white. */
-.logo {{ display: block; height: 66px; width: auto; flex: 0 0 auto; }}
-@media (max-width: 560px) {{ .logo {{ height: 54px; }} }}
-.logo-print {{ display: none; }}
-.wordmark {{ display: flex; flex-direction: column; line-height: 1.15; }}
-.wordmark b {{
-  font-family: 'Playfair PBI', Georgia, serif; font-weight: 700; font-size: 16.5px;
-  letter-spacing: .005em; color: #fff;
-}}
-.wordmark i {{
-  font-style: normal; font-size: 10.5px; font-weight: 600; letter-spacing: .2em;
-  text-transform: uppercase; color: var(--brand-orange); margin-top: 3px;
-}}
-.lockup-rule {{ flex: 1 1 24px; height: 1px; background: rgba(255,255,255,.18); min-width: 24px; }}
-.lockup-tag {{
-  font-size: 10px; font-weight: 600; letter-spacing: .19em; text-transform: uppercase;
-  color: var(--band-ink-2); border: 1px solid rgba(255,255,255,.22);
-  padding: 6px 12px; border-radius: 2px; white-space: nowrap;
-}}
-.band h1 {{
-  font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: clamp(34px, 6.2vw, 62px); line-height: .98; margin: 0 0 20px;
-  letter-spacing: -.015em; text-wrap: balance;
-}}
-.band-meta {{
-  display: flex; flex-wrap: wrap; gap: 8px 26px; margin: 0;
-  font-size: 13px; color: var(--band-ink-2);
-}}
-.band-meta b {{ color: var(--band-ink); font-weight: 500; }}
-.live {{ display: inline-flex; align-items: center; gap: 7px; }}
-.live::before {{
-  content: ''; width: 7px; height: 7px; border-radius: 50%;
-  background: var(--accent); animation: pulse 2.4s ease-in-out infinite;
-}}
-@keyframes pulse {{ 0%,100% {{ opacity: 1; }} 50% {{ opacity: .3; }} }}
-
-/* ---------- previous weeks ---------- */
-/* Deliberately quieter than the two panels above: it is context for the open cycle, not
-   a third headline. Same five figures, one row per closed cycle. */
-.prevweeks {{ margin-top: 26px; }}
-.prevweeks h3 {{
-  margin: 0; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: 18px; line-height: 1.2;
-}}
-.prev-sub, .prev-empty {{
-  margin: 6px 0 0; font-size: 13px; color: var(--ink-3); max-width: 74ch;
-}}
-.prevweeks .tablewrap {{ margin-top: 14px; }}
-.prevweeks table {{ font-size: 13px; }}
-.prevweeks td.name {{ min-width: 260px; font-variant-numeric: tabular-nums; }}
-.prev-to {{ display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 1px; }}
-
-/* ---------- controls ---------- */
-.controls {{
-  display: flex; align-items: center; justify-content: flex-end;
-  gap: 16px; margin: 22px 0 0; flex-wrap: wrap;
-}}
-.refresh {{
-  appearance: none; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer;
-  display: inline-flex; align-items: center; gap: 10px;
-  padding: 13px 26px; border-radius: 3px; border: 0;
-  background: var(--accent); color: #fff; letter-spacing: .01em;
-  box-shadow: 0 2px 0 rgba(0,0,0,.18); transition: filter .15s ease, transform .1s ease;
-}}
-.refresh:hover {{ filter: brightness(1.08); }}
-.refresh:active {{ transform: translateY(1px); box-shadow: 0 1px 0 rgba(0,0,0,.18); }}
-.refresh:focus-visible {{ outline: 2px solid #fff; outline-offset: 2px; }}
-.refresh[disabled] {{ opacity: .62; cursor: default; filter: none; transform: none; }}
-.refresh-ico {{
-  width: 15px; height: 15px; border-radius: 50%; flex: 0 0 auto;
-  border: 2.5px solid currentColor; border-top-color: transparent;
-}}
-/* Static until it is actually working, so the ring does not imply a pull that is not
-   happening. */
-.refresh.busy .refresh-ico {{ animation: spin .8s linear infinite; }}
-@keyframes spin {{ to {{ transform: rotate(360deg); }} }}
-.refresh-msg {{
-  margin: 12px 0 0; font-size: 13px; color: var(--band-ink-2);
-  border-left: 2px solid var(--accent); padding-left: 12px; max-width: 76ch;
-}}
-.refresh-msg a {{ color: var(--band-ink); }}
-.refresh-msg.bad {{ border-left-color: #E5484D; }}
-.refresh-msg .live-note {{ color: var(--band-ink-2); opacity: .8; }}
-
-/* The secondary control. It only ever opens the key dialog, so it stays quiet next to
-   the button that actually does the work. */
-.ghost {{
-  appearance: none; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
-  padding: 11px 16px; border-radius: 3px; letter-spacing: .01em;
-  background: transparent; color: var(--band-ink-2); border: 1px solid rgba(255,255,255,.24);
-  transition: color .15s ease, border-color .15s ease;
-}}
-.ghost:hover {{ color: #fff; border-color: rgba(255,255,255,.5); }}
-.ghost:focus-visible {{ outline: 2px solid #fff; outline-offset: 2px; }}
-
-/* Once a live pull has landed, the masthead stamp stops meaning "the build" and starts
-   meaning "just now", so it is marked rather than left to be read the old way. */
-.band .live b::after {{ content: ''; }}
-body.is-live .band .live b::after {{
-  content: ' · live'; color: var(--accent); font-weight: 700; letter-spacing: .04em;
-  text-transform: uppercase; font-size: .78em;
-}}
-
-/* ---------- key dialog ---------- */
-.keyveil {{
-  position: fixed; inset: 0; z-index: 60; display: grid; place-items: center;
-  background: rgba(20,18,17,.72); padding: 24px;
-}}
-.keyveil[hidden] {{ display: none; }}
-.keybox {{
-  background: var(--surface); color: var(--ink); border-radius: 6px;
-  padding: 28px 30px 24px; width: min(520px, 100%); box-shadow: 0 24px 70px rgba(0,0,0,.4);
-}}
-.keybox h3 {{ margin: 0 0 10px; font-size: 21px; }}
-.keybox p {{ margin: 0 0 18px; font-size: 13.5px; color: var(--ink-2); line-height: 1.6; }}
-.keybox label {{
-  display: block; font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase;
-  font-weight: 700; color: var(--ink-3); margin: 14px 0 6px;
-}}
-.keybox input {{
-  width: 100%; font: inherit; font-size: 14px; padding: 11px 12px;
-  border: 1px solid var(--rule); border-radius: 3px; background: var(--sunk); color: var(--ink);
-}}
-.keybox input:focus {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
-.keyrow {{ display: flex; gap: 10px; justify-content: flex-end; margin-top: 22px; flex-wrap: wrap; }}
-.keyrow .spacer {{ flex: 1; }}
-.keybox .btn-forget {{
-  appearance: none; font: inherit; font-size: 13px; cursor: pointer; padding: 11px 14px;
-  background: transparent; border: 0; color: var(--ink-3); text-decoration: underline;
-}}
-.keybox small {{ display: block; margin-top: 16px; font-size: 12px; color: var(--ink-3); line-height: 1.6; }}
-
-/* ---------- window tabs ---------- */
-.winbar {{
-  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-  margin: 40px 0 0; padding-bottom: 14px; border-bottom: 1px solid var(--rule);
-}}
-.winbar-label {{
-  font-size: 10.5px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase;
-  color: var(--ink-3);
-}}
-.tabs {{ display: flex; gap: 8px; flex-wrap: wrap; }}
-.tab {{
-  appearance: none; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
-  padding: 8px 16px; border-radius: 2px; border: 1px solid var(--rule);
-  background: var(--surface); color: var(--ink-2);
-}}
-.tab:hover {{ color: var(--ink); border-color: var(--ink-3); }}
-.tab.on {{
-  background: var(--onyx); border-color: var(--onyx); color: #fff; font-weight: 600;
-}}
-@media (prefers-color-scheme: dark) {{ .tab.on {{ background: var(--accent); border-color: var(--accent); }} }}
-:root[data-theme="dark"] .tab.on {{ background: var(--accent); border-color: var(--accent); }}
-.tab:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-
-/* ---------- kpi row ---------- */
-.kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; margin: 44px 0 0; }}
-.kpi {{
-  background: var(--surface); border: 1px solid var(--rule); border-radius: 3px;
-  padding: 18px 18px 16px; box-shadow: var(--shadow); border-top: 3px solid var(--rule);
-}}
-.kpi.accent {{ border-top-color: var(--accent); }}
-.kpi-label {{
-  margin: 0 0 10px; font-size: 11px; font-weight: 600; letter-spacing: .12em;
-  text-transform: uppercase; color: var(--ink-3);
-}}
-.kpi-value {{
-  margin: 0; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: clamp(26px, 3.1vw, 38px); line-height: 1;
-}}
-.kpi.accent .kpi-value {{ color: var(--accent-ink); }}
-.kpi-def {{ margin: 10px 0 0; font-size: 12px; color: var(--ink-3); }}
-.kpi-sub {{
-  margin: 6px 0 0; padding-top: 8px; border-top: 1px solid var(--rule-soft);
-  font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums;
-}}
-
-/* ---------- today / blended box ---------- */
-/* Deliberately unlike the KPI row above it: this box is a single day and mixes two
-   sources, so it should not read as more of the same window totals. */
-/* The one hero on the page. Burgundy is an approved background colorway, so going solid
-   here makes today unmistakable against the light report below without inventing a
-   colour. It tucks up under the masthead so it reads as part of the header block. */
-.today {{
-  margin-top: -26px; border-radius: 4px; overflow: hidden;
-  background: linear-gradient(155deg, var(--burgundy) 0%, color-mix(in srgb, var(--burgundy) 72%, var(--onyx)) 100%);
-  color: #fff; box-shadow: 0 3px 0 rgba(0,0,0,.16), 0 18px 44px -22px rgba(114,12,58,.7);
-}}
-.today-stale {{
-  background: linear-gradient(155deg, #4A4A4A 0%, var(--onyx) 100%);
-}}
-/* The weekly box is the same object over a longer bound, so it keeps the format and
-   drops only the masthead tuck: it sits in the flow under today, not under the band. */
-.today.week {{ margin-top: 20px; }}
-.week .today-flag {{ background: var(--onyx); color: #fff; }}
-.week-open .today-flag {{ background: var(--citron); color: #3A3000; }}
-.today-head {{ padding: 26px 28px 22px; }}
-.today-flag {{
-  display: inline-block; margin-bottom: 13px; padding: 6px 13px; border-radius: 2px;
-  background: var(--brand-orange); color: #fff;
-  font-size: 10.5px; font-weight: 700; letter-spacing: .17em; text-transform: uppercase;
-}}
-.today-stale .today-flag {{ background: var(--citron); color: #3A3000; }}
-.today-head h2 {{
-  font-size: clamp(26px, 3.6vw, 38px); line-height: 1.05; margin: 0; color: #fff;
-  letter-spacing: -.01em;
-}}
-.today-head h2::before {{ display: none; }}
-.today-head p {{ margin: 10px 0 0; font-size: 14px; color: rgba(255,255,255,.74); max-width: 64ch; }}
-
-.today-body {{
-  display: grid; grid-template-columns: minmax(230px, 1fr) 2.4fr; gap: 0;
-  border-top: 1px solid rgba(255,255,255,.15);
-}}
-.thero {{
-  padding: 26px 28px 28px; border-right: 1px solid rgba(255,255,255,.15);
-  background: rgba(0,0,0,.16);
-}}
-.thero-value {{
-  margin: 0; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: clamp(64px, 9vw, 104px); line-height: .86; color: var(--citron);
-  font-variant-numeric: tabular-nums; letter-spacing: -.02em;
-}}
-.today-stale .thero-value {{ color: rgba(255,255,255,.5); }}
-.thero-label {{
-  margin: 14px 0 0; font-size: 12px; font-weight: 700; letter-spacing: .13em;
-  text-transform: uppercase; color: #fff; line-height: 1.4;
-}}
-.thero-def {{ margin: 6px 0 0; font-size: 12px; color: rgba(255,255,255,.66); }}
-
-/* auto-fit rather than a fixed five: the five cells sit in one row when there is room
-   and reflow evenly when there is not, instead of leaving a hole in a 3+2 split. */
-.tgrid {{
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 0;
-  padding: 0;
-}}
-.tcell {{
-  padding: 24px 20px 26px; border-right: 1px solid rgba(255,255,255,.13);
-}}
-.tcell:last-child {{ border-right: 0; }}
-.tcell-label {{
-  margin: 0 0 10px; font-size: 10px; font-weight: 600; letter-spacing: .12em;
-  text-transform: uppercase; color: rgba(255,255,255,.62); line-height: 1.35;
-}}
-.tcell-value {{
-  margin: 0; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: clamp(24px, 2.6vw, 34px); line-height: 1; color: #fff;
-  font-variant-numeric: tabular-nums;
-}}
-.tcell-def {{ margin: 8px 0 0; font-size: 11px; color: rgba(255,255,255,.55); line-height: 1.4; }}
-.tnote {{
-  margin: 0; padding: 16px 28px 20px; background: rgba(0,0,0,.24);
-  font-size: 12px; color: rgba(255,255,255,.7); max-width: none;
-}}
-.tnote code {{ color: rgba(255,255,255,.9); }}
-.tflag {{
-  display: inline-block; margin-right: 7px; padding: 2px 8px; border-radius: 2px;
-  font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
-  background: var(--citron); color: #3A3000;
-}}
-
-/* ---------- sections ---------- */
-/* Numbered like a printed report: the counter gives the page a spine to read down,
-   and it makes any single section citable in an email. */
-.win {{ counter-reset: sec; }}
-section {{ margin-top: 56px; }}
-.sec-head {{ margin-bottom: 4px; position: relative; }}
-.sec-head h2 {{ display: flex; align-items: baseline; gap: 14px; }}
-.sec-head h2::before {{
-  counter-increment: sec; content: counter(sec, decimal-leading-zero);
-  font-family: 'Work Sans PBI', sans-serif; font-size: 12px; font-weight: 600;
-  letter-spacing: .12em; color: var(--accent); flex: 0 0 auto;
-  transform: translateY(-2px);
-}}
-.sec-video .sec-head h2::before {{ color: var(--video); }}
-/* A hairline across the full measure, under every section heading. */
-.sec-head::after {{
-  content: ''; display: block; height: 1px; background: var(--rule);
-  margin: 16px 0 0;
-}}
-.sec-head p {{ margin: 8px 0 0; color: var(--ink-2); font-size: 14px; max-width: 68ch; }}
-
-/* Video cards carry Slate so the two blocks are distinguishable at a glance. */
-.sec-video .card:hover, .sec-video .card:focus-visible {{ border-color: var(--slate); }}
-.sec-video .card-rank {{ color: var(--video); }}
-.sec-video .stat:first-child b {{ color: var(--video); }}
-.note {{
-  margin: 18px 0 0; padding: 12px 14px; background: var(--sunk);
-  border-left: 2px solid var(--accent); border-radius: 2px;
-  font-size: 13px; color: var(--ink-2); max-width: 78ch;
-}}
-/* A measurement caveat, not a styling flourish: it has to read as a caution above the
-   creative board rather than as another grey aside below it. */
-.note-warn {{
-  margin: 0 0 22px; border-left-color: var(--citron);
-  background: color-mix(in srgb, var(--citron) 12%, var(--sunk));
-  color: var(--ink); max-width: none;
-}}
-
-/* ---------- featured cards ---------- */
-/* Every creative the same size. Rank is carried by the number in the header and by
-   reading order, not by area: sizing one card bigger made the section about the layout
-   rather than about comparing five ads. auto-fit keeps them equal at any width. */
-.cards {{
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 14px; margin-top: 20px;
-}}
-.card {{
-  display: flex; flex-direction: column; position: relative;
-  appearance: none; text-align: left; font: inherit; color: inherit; cursor: pointer;
-  background: var(--surface); border: 1px solid var(--rule); border-radius: 3px;
-  padding: 0; overflow: hidden; box-shadow: var(--shadow);
-  transition: transform .16s ease, border-color .16s ease;
-}}
-.card:hover, .card:focus-visible {{ transform: translateY(-3px); border-color: var(--accent); }}
-.card:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-.card-head {{
-  display: flex; align-items: baseline; gap: 10px; flex: 0 0 auto;
-  padding: 12px 14px 11px; border-bottom: 1px solid var(--rule-soft);
-  background: var(--sunk);
-}}
-.card-rank {{
-  flex: 0 0 auto; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: 15px; line-height: 1; color: var(--accent-ink);
-}}
-.card-img {{
-  display: block; position: relative; background: var(--sunk); aspect-ratio: 4 / 5;
-  overflow: hidden; flex: 0 0 auto;
-}}
-/* contain, not cover. These creatives run 9:16 and 4:5; cropping them to the card's
-   square centre reduces a vertical ad to a swatch of its background colour and hides
-   the headline that is the whole reason to look at it. */
-.card-img img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
-/* A video ad's poster frame is a still like any other, so the format has to be marked
-   or the two blocks look identical. */
-.play {{
-  position: absolute; inset: 0; margin: auto; width: 54px; height: 54px; z-index: 2;
-  border-radius: 50%; background: rgba(16,14,13,.6); backdrop-filter: blur(3px);
-  border: 1.5px solid rgba(255,255,255,.85);
-}}
-.play::after {{
-  content: ''; position: absolute; inset: 0; margin: auto; width: 0; height: 0;
-  border-style: solid; border-width: 10px 0 10px 16px;
-  border-color: transparent transparent transparent #fff; transform: translateX(2px);
-}}
-.card-missing {{ display: grid; place-items: center; height: 100%; font-size: 12px; color: var(--ink-3); }}
-.card-body {{ display: block; padding: 12px 15px 15px; flex: 0 0 auto; }}
-/* Two lines, always. These names run to 45 characters and a third line on one card
-   pushed its whole creative out of step with the four beside it. */
-.card-name {{
-  font-weight: 600; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere;
-  color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2;
-  -webkit-box-orient: vertical; overflow: hidden; min-height: 2.7em;
-}}
-.card-set {{
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  font-size: 12px; color: var(--ink-3);
-}}
-/* Fit the stats to the card, not to a fixed column count. Locked at three columns, a
-   card narrow enough to sit five-across gave each stat about 57px and clipped the third
-   one against the card's overflow:hidden edge. auto-fit drops to two columns instead. */
-.card-stats {{
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(78px, 1fr)); gap: 12px 10px;
-  margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--rule-soft);
-}}
-/* Grid items default to min-width:auto and refuse to shrink below their longest word,
-   which is what pushed the row past the card edge rather than wrapping it. */
-.stat {{ display: block; min-width: 0; }}
-.stat b {{
-  display: block; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: clamp(15px, 1.35vw, 19px); line-height: 1.1; overflow-wrap: anywhere;
-}}
-.stat:first-child b {{ color: var(--accent-ink); }}
-.stat i {{
-  display: block; margin-top: 2px; font-style: normal; font-size: 10px;
-  letter-spacing: .07em; text-transform: uppercase; color: var(--ink-3);
-  overflow-wrap: anywhere; line-height: 1.3;
-}}
-.chip {{
-  display: inline-block; padding: 2px 7px; border-radius: 2px;
-  font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
-}}
-/* Citron is the brand's warning colour and is used for nothing else on this page. */
-.chip-thin {{
-  background: color-mix(in srgb, var(--citron) 30%, transparent);
-  color: #6B5A00; border: 1px solid color-mix(in srgb, var(--citron) 55%, transparent);
-}}
-@media (prefers-color-scheme: dark) {{ .chip-thin {{ color: var(--citron); }} }}
-:root[data-theme="dark"] .chip-thin {{ color: var(--citron); }}
-.fmt {{
-  display: inline-block; margin-left: 8px; padding: 1px 6px; border-radius: 2px;
-  font-size: 9.5px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
-  vertical-align: 1px; border: 1px solid var(--rule); color: var(--ink-3);
-}}
-.fmt-video {{ border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent-ink); }}
-
-/* ---------- daily charts ---------- */
-/* Two charts, never two y-axes. Registrations and spend are different scales, so they
-   get a chart each; one series per chart means the heading is the legend.
-   Mark colours are brand hues re-stepped to pass the palette validator against each
-   surface: the raw brand Slate is 2.07:1 on white and Citron 1.32:1, both unusable as
-   marks. Light #E8431B / #00918A and dark #DE5433 / #12A296 pass every check. */
-.days {{ display: grid; gap: 18px; margin-top: 22px; }}
-.chart {{
-  margin: 0; background: var(--surface); border: 1px solid var(--rule);
-  border-radius: 3px; padding: 16px 18px 10px;
-  --mark: {orange};
-}}
-.s-reg {{ --mark: #E8431B; }}
-.s-spend {{ --mark: #00918A; }}
-@media (prefers-color-scheme: dark) {{
-  .s-reg {{ --mark: #DE5433; }} .s-spend {{ --mark: #12A296; }}
-}}
-:root[data-theme="dark"] .s-reg {{ --mark: #DE5433; }}
-:root[data-theme="dark"] .s-spend {{ --mark: #12A296; }}
-.chart figcaption {{
-  display: flex; align-items: baseline; justify-content: space-between; gap: 14px;
-  margin-bottom: 6px;
-}}
-.chart-label {{
-  font-size: 11px; font-weight: 600; letter-spacing: .13em; text-transform: uppercase;
-  color: var(--ink-2);
-}}
-.chart-peak {{ font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }}
-/* Scale uniformly. preserveAspectRatio="none" would fit the box exactly but stretch the
-   axis labels and value text horizontally at every width except 760px. */
-.chart svg {{ display: block; width: 100%; height: auto; }}
-.cgrid {{ stroke: var(--rule-soft); stroke-width: 1; vector-effect: non-scaling-stroke; }}
-.cmark {{ fill: var(--mark); transition: opacity .12s ease; }}
-.chit {{ fill: transparent; }}
-.cday {{
-  fill: var(--ink-3); font-size: 11px; text-anchor: middle;
-  font-family: 'Work Sans PBI', sans-serif;
-}}
-/* Only the newest bar carries a standing value; the rest surface on hover or focus, so
-   the axis does not turn into a wall of numerals as the window grows. */
-.cval {{
-  fill: var(--ink); font-size: 12.5px; font-weight: 600; text-anchor: middle;
-  font-family: 'Work Sans PBI', sans-serif; font-variant-numeric: tabular-nums;
-  opacity: 0; transition: opacity .12s ease;
-}}
-.cbar.is-last .cval {{ opacity: 1; }}
-.cbar:hover .cval, .cbar:focus-visible .cval {{ opacity: 1; }}
-.cbar:hover .cmark {{ opacity: .78; }}
-.cbar:focus {{ outline: none; }}
-.cbar:focus-visible .cmark {{ opacity: .78; }}
-.cbar:focus-visible .chit {{
-  fill: color-mix(in srgb, var(--mark) 10%, transparent);
-}}
-
-/* ---------- tables ---------- */
-.tablewrap {{
-  margin-top: 20px; overflow-x: auto; background: var(--surface);
-  border: 1px solid var(--rule); border-radius: 3px;
-}}
-table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; }}
-thead th {{
-  position: sticky; top: 0; background: var(--sunk); z-index: 1;
-  text-align: right; padding: 11px 14px; font-size: 10.5px; font-weight: 600;
-  letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3);
-  border-bottom: 1px solid var(--rule); white-space: nowrap;
-}}
-thead th:first-child, thead th.l {{ text-align: left; }}
-tbody td {{ padding: 10px 14px; border-bottom: 1px solid var(--rule-soft); vertical-align: middle; }}
-tbody tr:last-child td {{ border-bottom: 0; }}
-tbody tr:hover {{ background: var(--sunk); }}
-td.num {{ text-align: right; white-space: nowrap; }}
-td.num.strong {{ font-weight: 600; color: var(--accent-ink); }}
-tr.zero td.num.strong {{ color: var(--ink-3); font-weight: 400; }}
-/* Sequential single hue behind the ranked column: 64 rows of bare numerals hide where
-   the mass sits. The bar is decoration under a value that is always readable on its own. */
-.bar-cell {{ position: relative; }}
-.rbar {{
-  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
-  width: var(--w); max-width: calc(100% - 20px); height: 20px; border-radius: 2px;
-  background: color-mix(in srgb, var(--accent) 26%, transparent);
-}}
-tr.zero .rbar {{ display: none; }}
-.rval {{ position: relative; }}
-td.name {{ min-width: 240px; }}
-.ad-name {{ display: block; font-weight: 500; overflow-wrap: anywhere; }}
-.ad-set {{ display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 1px; }}
-.cell-thumb {{ width: 60px; padding-right: 0; }}
-/* Portrait box, and contain rather than cover, for the same reason the cards use it:
-   these creatives are 9:16, and a square crop reduces a row to a slab of background
-   colour that looks identical to the row above it. */
-.thumb {{
-  display: block; position: relative; width: 42px; height: 56px; padding: 0;
-  border-radius: 2px; overflow: hidden; border: 1px solid var(--rule);
-  background: var(--sunk); cursor: pointer; appearance: none;
-}}
-.thumb img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
-.thumb[data-video]::after {{
-  content: ''; position: absolute; inset: 0; margin: auto; width: 0; height: 0;
-  border-style: solid; border-width: 7px 0 7px 11px;
-  border-color: transparent transparent transparent #fff;
-  filter: drop-shadow(0 0 3px rgba(0,0,0,.95));
-}}
-.thumb:hover, .thumb:focus-visible {{ border-color: var(--accent); }}
-.thumb:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-.thumb-missing {{ cursor: default; }}
-
-/* ---------- lightbox ---------- */
-.lb[hidden] {{ display: none; }}
-.lb {{
-  position: fixed; inset: 0; z-index: 50; display: grid; place-items: center;
-  background: rgba(16,14,13,.74); padding: 24px; backdrop-filter: blur(4px);
-}}
-.lb-panel {{
-  background: var(--surface); border-radius: 4px; max-width: 940px; width: 100%;
-  max-height: 90vh; overflow: auto; display: grid; grid-template-columns: 1fr 1fr;
-  box-shadow: 0 24px 64px -20px rgba(0,0,0,.6);
-}}
-.lb-img {{ background: var(--sunk); display: grid; place-items: center; min-height: 220px; }}
-.lb-img img {{ width: 100%; height: 100%; max-height: 90vh; object-fit: contain; display: block; }}
-.lb-side {{ padding: 26px 28px 28px; }}
-.lb-side h3 {{
-  margin: 0; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: 21px; line-height: 1.2; overflow-wrap: anywhere;
-}}
-.lb-sub {{ margin: 6px 0 0; font-size: 12.5px; color: var(--ink-3); }}
-.lb-grid {{
-  display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 18px;
-  margin: 20px 0 0; padding-top: 18px; border-top: 1px solid var(--rule);
-}}
-.lb-grid div b {{
-  display: block; font-family: 'Playfair PBI', Georgia, serif; font-weight: 700;
-  font-size: 19px; line-height: 1.1; font-variant-numeric: tabular-nums;
-}}
-.lb-grid div i {{
-  display: block; font-style: normal; margin-top: 2px; font-size: 10px;
-  letter-spacing: .09em; text-transform: uppercase; color: var(--ink-3);
-}}
-.lb-copy {{
-  margin: 18px 0 0; padding-top: 16px; border-top: 1px solid var(--rule);
-  font-size: 13px; color: var(--ink-2); white-space: pre-wrap;
-  max-height: 190px; overflow: auto;
-}}
-.lb-actions {{ display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }}
-.btn {{
-  appearance: none; font: inherit; font-size: 13px; font-weight: 500;
-  padding: 9px 15px; border-radius: 2px; cursor: pointer; text-decoration: none;
-  border: 1px solid var(--rule); background: var(--surface); color: var(--ink);
-}}
-.btn-primary {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
-.btn:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
-
-/* ---------- method ---------- */
-.method {{
-  margin-top: 52px; padding-top: 22px; border-top: 1px solid var(--rule);
-  font-size: 12.5px; color: var(--ink-3);
-}}
-.method h3 {{
-  margin: 0 0 10px; font-size: 11px; font-weight: 600; letter-spacing: .13em;
-  text-transform: uppercase; color: var(--ink-2);
-}}
-.method ul {{ margin: 0; padding-left: 18px; max-width: 82ch; }}
-.method li {{ margin-bottom: 7px; }}
-
-/* ---------- colophon ---------- */
-.colophon {{
-  margin-top: 44px; padding: 26px 0 0; border-top: 2px solid var(--onyx);
-}}
-@media (prefers-color-scheme: dark) {{ .colophon {{ border-top-color: var(--rule); }} }}
-:root[data-theme="dark"] .colophon {{ border-top-color: var(--rule); }}
-.colophon h3 {{
-  margin: 0 0 16px; font-size: 10.5px; font-weight: 600; letter-spacing: .16em;
-  text-transform: uppercase; color: var(--ink-2);
-}}
-.swatches {{ display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; }}
-.sw {{ display: flex; flex-direction: column; gap: 2px; }}
-.sw-chip {{
-  display: block; height: 34px; border-radius: 2px; margin-bottom: 7px;
-  border: 1px solid rgba(0,0,0,.12);
-}}
-.sw-name {{ font-size: 11.5px; font-weight: 600; color: var(--ink); }}
-.sw-pms {{ font-size: 10.5px; color: var(--ink-3); }}
-.sw-use {{
-  font-size: 9.5px; letter-spacing: .09em; text-transform: uppercase;
-  color: var(--ink-3); margin-top: 3px;
-}}
-.colo-foot {{
-  display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap;
-  margin: 22px 0 0; padding-top: 16px; border-top: 1px solid var(--rule-soft);
-  font-size: 11.5px; color: var(--ink-3);
-}}
-
-@media (max-width: 1080px) {{
-  .kpis {{ grid-template-columns: repeat(3, 1fr); }}
-  .today-body {{ grid-template-columns: 1fr; }}
-  .thero {{ border-right: 0; border-bottom: 1px solid rgba(255,255,255,.15); }}
-}}
-@media (max-width: 980px) {{
-  .kpis {{ grid-template-columns: repeat(2, 1fr); margin-top: 32px; }}
-  .cards {{ grid-template-columns: repeat(2, 1fr); }}
-  .lb-panel {{ grid-template-columns: 1fr; }}
-}}
-@media (max-width: 560px) {{
-  .kpis {{ grid-template-columns: 1fr; }}
-  .cards {{ grid-template-columns: 1fr; }}
-  .card-stats {{ grid-template-columns: repeat(2, 1fr); }}
-}}
-@media (prefers-reduced-motion: reduce) {{ * {{ transition: none !important; animation: none !important; }} }}
-
-/* ---------- print ---------- */
-/* Clients print these and hand them round a room. Without this the dark panels burn a
-   cartridge, the tabs print as dead buttons, and the hidden window vanishes silently. */
-@media print {{
-  @page {{ margin: 14mm; }}
-  body {{ background: #fff; color: #000; font-size: 10.5pt; }}
-  .band {{
-    background: #fff !important; color: #000; padding: 0 0 12pt; border-bottom: 2pt solid #000;
-  }}
-  .band::before {{ display: none; }}
-  .wordmark b, .band h1, .band-meta b {{ color: #000; }}
-  .band-meta, .lockup-tag {{ color: #333; }}
-  .logo-screen {{ display: none; }}
-  .logo-print {{ display: block; }}
-  .lockup-rule {{ background: #ccc; }}
-  .controls, .refresh, .refresh-msg, .winbar, .lb, .keyveil {{ display: none !important; }}
-  /* Print every window, each labelled, rather than only whichever tab was open. */
-  .win[hidden] {{ display: block !important; }}
-  .win::before {{
-    content: 'Window: ' attr(data-label); display: block; margin: 18pt 0 6pt;
-    font-size: 9pt; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
-  }}
-  .today {{
-    background: #fff !important; color: #000; border: 1.5pt solid #000; box-shadow: none;
-  }}
-  .today-head h2, .tcell-value, .thero-label {{ color: #000; }}
-  .today-head p, .tcell-label, .tcell-def, .tnote {{ color: #333; }}
-  .thero-value {{ color: #000; }}
-  .thero, .tnote {{ background: #fff !important; }}
-  .today-flag {{ background: #000 !important; color: #fff !important; }}
-  .card, .chart, .tablewrap, .kpi {{
-    box-shadow: none; border: .75pt solid #999; break-inside: avoid;
-  }}
-  section, figure, tr {{ break-inside: avoid; }}
-  h2 {{ break-after: avoid; }}
-  thead {{ display: table-header-group; }}
-  a[href^="http"]::after {{ content: ''; }}
-}}
+{css}
 </style>
 </head>
 <body>
 
 <header class="band">
   <div class="wrap">
-    <div class="lockup">
+    <div class="brand">
       {logomark}
-      <span class="lockup-rule"></span>
-      <span class="lockup-tag">Paid Media Report</span>
+      <div>
+        <p class="eyebrow">Joy of Marketing · Weekly Webinar Ads</p>
+        <h1>Weekly Webinar</h1>
+        <p class="band-meta">
+          Account {account} · {account_id} · {matched} webinar campaigns,
+          <b id="band-campaigns">{live_count} delivering now</b> ·
+          Updated <b id="stamp">{stamp}</b>
+        </p>
+      </div>
     </div>
-    <h1>Weekly Webinar<br>Performance</h1>
-    <p class="band-meta">
-      <span>Account <b>{account}</b> · {account_id}</span>
-      <span>Campaigns <b>all {matched} webinar-named</b>, <b id="band-campaigns">{live_count} delivering now</b></span>
-      <span class="live">Updated <b id="stamp">{stamp}</b></span>
-    </p>
-    <div class="controls">
-      <button class="refresh" id="refresh" type="button">
-        <span class="refresh-ico" aria-hidden="true"></span>
-        <span id="refresh-text">Refresh</span>
-      </button>
-      <button class="ghost" id="livebtn" type="button" hidden>Live data keys</button>
+    <div class="band-side">{pace}
+      <div class="controls">
+        <button class="refresh" id="refresh" type="button">
+          <span class="refresh-ico" aria-hidden="true"></span>
+          <span id="refresh-text">Refresh</span>
+        </button>
+        <button class="ghost" id="livebtn" type="button" hidden>Live data keys</button>
+      </div>
     </div>
     <p class="refresh-msg" id="refresh-msg" hidden></p>
   </div>
@@ -1606,8 +963,8 @@ td.name {{ min-width: 240px; }}
 
 {windows}
 
-  <div class="method">
-    <h3>How to read this</h3>
+  <details class="fold">
+    <summary>How to read this</summary>
     <ul>
       <li><b>Five metrics, everywhere.</b> Registrations, cost per registration, link clicks,
           cost per link click, and total spent. Every ranking on this page uses them and
@@ -1653,19 +1010,19 @@ td.name {{ min-width: 240px; }}
       <li><b>Source.</b> Meta Graph API v21.0, GoHighLevel form submissions and the Hyros
           attribution API, all read-only.
           All Meta figures are on the ad account's own clock, America/Los_Angeles. Creatives
-          are downloaded and embedded because Meta's image links are signed and expire.
-          Nothing on this page is estimated or inferred.</li>
+          are downloaded and kept with the page because Meta's image links are signed and expire.
+          Nothing on this page is estimated or inferred, with one stated exception: when
+          Meta's hourly figures come back short on a day a weekly cycle starts or ends
+          partway through, that day's spend is split by hours and the cycle says so.</li>
+      <li><b>Spend is read two ways.</b> Meta has returned zeroes for day-level spend
+          (21 October 2026) and for hourly spend (from 9 PM Pacific on 14 November 2026)
+          while answering normally, so every day is read from both and the larger figure
+          is used. A zeroed read can only under-count.</li>
     </ul>
-  </div>
+  </details>
 
-  <div class="colophon">
-    <h3>Brand palette · PBI Brand Standards v1.0</h3>
-    <div class="swatches">{swatches}</div>
-    <div class="colo-foot">
-      <span>Photography Business Institute® · Onyx, Orange &amp; White are the core logomark colorways</span>
-      <span>Set in Playfair Display &amp; Work Sans, standing in for Knockout, Gunterz &amp; Optika</span>
-    </div>
-  </div>
+  <p class="foot">Photography Business Institute® · Joy of Marketing · built from the
+     {build_stamp} pull</p>
 </div>
 
 <div class="lb" id="lb" hidden role="dialog" aria-modal="true" aria-labelledby="lb-title">
@@ -1716,6 +1073,8 @@ td.name {{ min-width: 240px; }}
 const LIVE_CFG = {live_cfg};
 const ADS = {payload};
 const THUMBS = {thumbs};
+const COPY = {copy};
+const ROWS_SHOWN = {rows_shown};
 let WIN = "{default}";
 const BUILD_STAMP = "{build_stamp}";
 
@@ -1764,7 +1123,8 @@ async function refresh() {{
   }}
 
   busy(true, 'Refreshing');
-  msg('Pulling the account from Meta, rebuilding and publishing. Takes a few seconds.');
+  msg('Pulling Meta, GoHighLevel and Hyros, then rebuilding. About a minute; '
+    + 'the numbers below stay up until it lands.');
 
   let res;
   try {{
@@ -1778,19 +1138,99 @@ async function refresh() {{
     published();
     return;
   }}
-
-  let body = {{}};
-  try {{ body = await res.json(); }} catch (err) {{ /* non-JSON: fall through to status */ }}
-
-  if (res.ok && body.ok) {{
-    busy(true, 'Reloading');
-    location.reload();
-  }} else {{
+  // serve.py answers at once and works in the background; 409 means a refresh was
+  // already running (the automatic one, usually), which is as good as having started it.
+  if (res.status !== 202 && res.status !== 409) {{
     busy(false);
-    msg('Refresh failed: ' + (body.error || ('HTTP ' + res.status)) +
-        '. The numbers below are unchanged, from ' + BUILD_STAMP + '.', true);
+    msg('Refresh failed: HTTP ' + res.status + '. The numbers below are unchanged, from '
+        + BUILD_STAMP + '.', true);
+    return;
+  }}
+  watchRefresh();
+}}
+
+// Follow a refresh serve.py is running, then reload onto the new build.
+async function watchRefresh() {{
+  busy(true, 'Refreshing');
+  const started = Date.now();
+  for (;;) {{
+    await new Promise(function (r) {{ setTimeout(r, 2000); }});
+    let st;
+    try {{
+      st = await (await fetch('status', {{ cache: 'no-store' }})).json();
+    }} catch (err) {{ continue; }}
+    if (st.running) {{
+      const secs = Math.round((Date.now() - started) / 1000);
+      msg((st.step || 'Refreshing') + '… ' + secs + 's. The numbers below stay up until it lands.');
+      continue;
+    }}
+    if (st.error) {{
+      busy(false);
+      msg('Refresh failed: ' + st.error + '. The numbers below are unchanged, from '
+          + BUILD_STAMP + '.', true);
+    }} else {{
+      busy(true, 'Reloading');
+      location.reload();
+    }}
+    return;
   }}
 }}
+
+// Under serve.py only: a page opened onto an old build refreshes itself, so the first
+// thing on screen is never an eight-hour-old number presented as today's.
+(async function () {{
+  if (location.protocol === 'file:') return;
+  let st;
+  try {{
+    const r = await fetch('status', {{ cache: 'no-store' }});
+    if (!r.ok) return;
+    st = await r.json();
+  }} catch (err) {{ return; }}
+  if (st.running) {{ msg('A refresh is already running.'); watchRefresh(); return; }}
+  if (st.stale) {{
+    msg('This build is ' + st.age_min + ' minutes old, so a refresh has started on its own.');
+    try {{ await fetch('refresh?auto=1', {{ method: 'POST' }}); }} catch (err) {{ return; }}
+    watchRefresh();
+  }}
+}})();
+
+// The header's pace bar, repainted by live.js after a live pull.
+window.paintPace = function (spend, share) {{
+  const box = document.getElementById('pace');
+  if (!box) return;
+  const target = parseFloat(box.dataset.target) || 0;
+  if (!target) return;
+  const pct = spend / target * 100;
+  document.getElementById('pace-spend').textContent =
+    '$' + Math.round(spend).toLocaleString('en-US');
+  document.getElementById('pace-fill').style.width = Math.min(pct, 100).toFixed(1) + '%';
+  document.getElementById('pace-tick').style.left = Math.min(share * 100, 100).toFixed(1) + '%';
+  document.getElementById('pace-pct').textContent = Math.round(pct) + '% of the weekly budget';
+  document.getElementById('pace-time').textContent = Math.round(share * 100) + '% of the week gone';
+}};
+
+// "Every ad" shows its first rows and folds the rest behind one button. live.js calls
+// this again after it repaints a table, since it adds and reorders rows.
+window.foldRows = function () {{
+  document.querySelectorAll('tbody.foldable').forEach(function (tb) {{
+    const rows = tb.children;
+    const open = tb.dataset.open === '1';
+    for (let i = 0; i < rows.length; i++) rows[i].hidden = !open && i >= ROWS_SHOWN;
+    const btn = document.querySelector('[data-more="' + tb.id + '"]');
+    if (!btn) return;
+    btn.parentNode.hidden = rows.length <= ROWS_SHOWN;
+    btn.textContent = open ? 'Show the top ' + ROWS_SHOWN + ' only'
+                           : 'Show all ' + rows.length + ' ads';
+  }});
+}};
+document.addEventListener('click', function (e) {{
+  const b = e.target.closest('[data-more]');
+  if (!b) return;
+  const tb = document.getElementById(b.dataset.more);
+  tb.dataset.open = tb.dataset.open === '1' ? '' : '1';
+  window.foldRows();
+}});
+window.foldRows();
 
 // Published copy: ask GitHub for this same page again, bypassing the cache, and reload
 // if a newer pull has been published since. Pages can lag a push by up to a minute, so
@@ -1925,7 +1365,7 @@ function openAd(id) {{
   document.getElementById('lb-grid').innerHTML =
     stats.map(function (s) {{ return '<div><b>' + s[1] + '</b><i>' + s[0] + '</i></div>'; }}).join('');
   const copy = document.getElementById('lb-copy');
-  const text = [a.headline, a.body].filter(Boolean).join('\\n\\n');
+  const text = [COPY[a.h], COPY[a.b]].filter(Boolean).join('\\n\\n');
   copy.textContent = text;
   copy.hidden = !text;
   const link = document.getElementById('lb-link');

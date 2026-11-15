@@ -351,13 +351,20 @@
     });
   }
 
-  /** {date: [campaign_id, ...]} for the range, in ONE Meta read. Hyros has to be asked
-      about the campaigns that delivered on each DAY: reusing one list for the whole range
-      loses any campaign paused partway through, silently and with no error. */
-  async function metaCampaignDays(since, until) {
+  /**
+   * Meta's day-level figures, one read: {date: {spend, clicks, form, page, ids[]}}.
+   *
+   * Mirrors pull.py's campaign_day_rows(). It does two jobs. `ids` is the campaigns that
+   * delivered on each DAY, which Hyros has to be asked about day by day (one list for the
+   * whole range silently loses any campaign paused partway through). The figures are the
+   * cross-check on the hourly buckets: Meta zeroed day-level spend on 2026-10-21 and then
+   * zeroed HOURLY spend, impressions and link clicks from 21:00 on 2026-11-14, each time
+   * answering 200. So every day is read both ways and each metric takes the larger.
+   */
+  async function metaDayLevel(since, until) {
     var rows = await graphAll('/' + ACT + '/insights', {
       level: 'campaign',
-      fields: 'campaign_id',
+      fields: 'campaign_id,spend,inline_link_clicks,actions',
       filtering: filterJSON(),
       time_range: JSON.stringify({ since: since, until: until }),
       time_increment: 1,
@@ -365,14 +372,20 @@
     });
     var out = {};
     rows.forEach(function (r) {
-      (out[r.date_start] = out[r.date_start] || []).push(String(r.campaign_id));
+      var d = out[r.date_start] = out[r.date_start] ||
+        { spend: 0, clicks: 0, form: 0, page: 0, ids: [] };
+      var parts = regParts(r);
+      d.spend += fnum(r, 'spend');
+      d.clicks += parseInt(fnum(r, 'inline_link_clicks'), 10);
+      d.form += parts[0];
+      d.page += parts[1];
+      d.ids.push(String(r.campaign_id));
     });
     return out;
   }
 
-  async function metaDaily(since, until) {
-    // Day-level rows return spend "0" (2026-10-21); sum the hourly buckets instead.
-    var rows = await graphAll('/' + ACT + '/insights', {
+  function hourlyRows(since, until) {
+    return graphAll('/' + ACT + '/insights', {
       level: 'account',
       fields: 'spend,inline_link_clicks,actions',
       breakdowns: 'hourly_stats_aggregated_by_advertiser_time_zone',
@@ -381,54 +394,94 @@
       time_increment: 1,
       limit: 500
     });
+  }
+
+  var DAY_KEYS = ['spend', 'clicks', 'form', 'page'];
+  function zeroDay() { return { spend: 0, clicks: 0, form: 0, page: 0 }; }
+  function rowFigures(r) {
+    var parts = regParts(r);
+    return { spend: fnum(r, 'spend'), clicks: parseInt(fnum(r, 'inline_link_clicks'), 10),
+             form: parts[0], page: parts[1] };
+  }
+  /** How far the hourly sum sits under the day-level figure, past rounding noise. */
+  function shortBy(k, hourly, dayLvl) {
+    var gap = dayLvl - hourly;
+    var floor = k === 'spend' ? Math.max(0.5, dayLvl * 0.01) : 0.5;
+    return gap > floor ? gap : 0;
+  }
+
+  function metaDaily(hourly, dayLevel, since, until) {
     var days = {};
-    rows.forEach(function (r) {
-      var d = days[r.date_start] = days[r.date_start] ||
-        { spend: 0, clicks: 0, form: 0, page: 0 };
-      var parts = regParts(r);
-      d.spend += fnum(r, 'spend');
-      d.clicks += parseInt(fnum(r, 'inline_link_clicks'), 10);
-      d.form += parts[0];
-      d.page += parts[1];
+    hourly.forEach(function (r) {
+      if (r.date_start < since || r.date_start > until) return;
+      var d = days[r.date_start] = days[r.date_start] || zeroDay();
+      var f = rowFigures(r);
+      DAY_KEYS.forEach(function (k) { d[k] += f[k]; });
+    });
+    Object.keys(dayLevel).forEach(function (k) {
+      if (k >= since && k <= until && !days[k]) days[k] = zeroDay();
     });
     return Object.keys(days).sort().map(function (k) {
+      var h = days[k], d = dayLevel[k] || zeroDay();
       return {
         date: k,
-        spend: r2(days[k].spend),
-        link_clicks: days[k].clicks,
-        meta_lead_form: days[k].form,
-        meta_page_optin: days[k].page
+        spend: r2(Math.max(h.spend, d.spend)),
+        link_clicks: Math.max(h.clicks, d.clicks),
+        meta_lead_form: Math.max(h.form, d.form),
+        meta_page_optin: Math.max(h.page, d.page)
       };
     });
   }
 
-  /** Spend and link clicks between two instants, from Meta's hourly buckets. */
-  async function metaInstantRange(opened, closed) {
-    var tz = CFG.account_tz;
-    var rows = await graphAll('/' + ACT + '/insights', {
-      level: 'account',
-      fields: 'spend,inline_link_clicks,actions',
-      breakdowns: 'hourly_stats_aggregated_by_advertiser_time_zone',
-      filtering: filterJSON(),
-      time_range: JSON.stringify({ since: ymd(tz, opened), until: ymd(tz, closed) }),
-      time_increment: 1,
-      limit: 500
-    });
-    var spend = 0, clicks = 0, hours = 0, form = 0;
-    rows.forEach(function (r) {
+  /**
+   * Spend, link clicks and instant forms between two instants: pull.py's meta_range().
+   * Hourly buckets inside the window, plus whatever the day-level figure says the hourly
+   * read dropped: in full for a day wholly inside the window, by share of hours for a day
+   * the window cuts through (`estimated`).
+   */
+  function metaInstantRange(hourly, dayLevel, opened, closed) {
+    var tz = CFG.account_tz, now = new Date();
+    var since = ymd(tz, opened), until = ymd(tz, closed);
+    var inside = {}, whole = {}, hours = 0;
+    hourly.forEach(function (r) {
+      if (r.date_start < since || r.date_start > until) return;
       var bucket = r.hourly_stats_aggregated_by_advertiser_time_zone || '';
       var hour = parseInt(bucket.slice(0, 2), 10);
       if (isNaN(hour)) return;
+      var f = rowFigures(r);
+      var all = whole[r.date_start] = whole[r.date_start] || zeroDay();
+      DAY_KEYS.forEach(function (k) { all[k] += f[k]; });
       var p = r.date_start.split('-').map(Number);
       var stamp = zoned(tz, p[0], p[1], p[2], hour, 0);
       if (stamp >= opened && stamp < closed) {
-        spend += fnum(r, 'spend');
-        clicks += parseInt(fnum(r, 'inline_link_clicks'), 10);
+        var ins = inside[r.date_start] = inside[r.date_start] || zeroDay();
+        DAY_KEYS.forEach(function (k) { ins[k] += f[k]; });
         hours += 1;
-        form += regParts(r)[0];
       }
     });
-    return { spend: r2(spend), clicks: clicks, hours: hours, form: form };
+    var tot = zeroDay(), estimated = false, seen = {};
+    Object.keys(inside).concat(Object.keys(dayLevel)).forEach(function (day) {
+      if (seen[day] || day < since || day > until) return;
+      seen[day] = 1;
+      var p = day.split('-').map(Number);
+      var d0 = zoned(tz, p[0], p[1], p[2], 0, 0);
+      var n = addDays(day, 1).split('-').map(Number);
+      var d1 = zoned(tz, n[0], n[1], n[2], 0, 0);
+      var ranTo = d1 < now ? d1 : now;
+      var lo = opened > d0 ? opened : d0, hi = closed < ranTo ? closed : ranTo;
+      if (hi <= lo) return;
+      var isWhole = opened <= d0 && closed.getTime() >= ranTo.getTime() - 6e5;
+      var share = isWhole ? 1 : (hi - lo) / (ranTo - d0);
+      var ins = inside[day] || zeroDay(), all = whole[day] || zeroDay();
+      var dl = dayLevel[day] || zeroDay();
+      DAY_KEYS.forEach(function (k) {
+        var gap = shortBy(k, all[k], dl[k]);
+        tot[k] += ins[k] + gap * share;
+        if (gap && !isWhole && (k === 'spend' || k === 'clicks')) estimated = true;
+      });
+    });
+    return { spend: r2(tot.spend), clicks: Math.round(tot.clicks), hours: hours,
+             form: Math.round(tot.form), estimated: estimated };
   }
 
   async function creativeMap(adIds) {
@@ -547,12 +600,14 @@
     };
   }
 
-  async function weekCycle(campaignIds, opened, closed, now, subs) {
+  async function weekCycle(campaignIds, opened, closed, now, subs, hourly, dayLevel) {
     var apiClose = closed > now ? now : closed;
-    var m = await metaInstantRange(opened, apiClose);
-    var dayIds = (await insights('campaign', ymd(CFG.account_tz, opened),
-                                 ymd(CFG.account_tz, apiClose)))
-      .map(function (r) { return String(r.campaign_id); });
+    var m = metaInstantRange(hourly, dayLevel, opened, apiClose);
+    var o = ymd(CFG.account_tz, opened), c = ymd(CFG.account_tz, apiClose), idSet = {};
+    Object.keys(dayLevel).forEach(function (day) {
+      if (day >= o && day <= c) dayLevel[day].ids.forEach(function (id) { idSet[id] = 1; });
+    });
+    var dayIds = Object.keys(idSet);
     var ids = dayIds.length ? dayIds : campaignIds;
     var hy = await hyrosRange(ids, isoOffset(CFG.week_tz, opened, true),
                               isoOffset(CFG.week_tz, apiClose, true));
@@ -570,6 +625,7 @@
       buckets: m.hours,
       tz_abbrev: tzAbbrev(CFG.week_tz, opened),
       spend: m.spend,
+      spend_estimated: m.estimated,
       link_clicks: m.clicks,
       cost_per_link_click: m.clicks ? r2(m.spend / m.clicks) : null,
       leads: leads,
@@ -636,16 +692,17 @@
     // sliced per window: three separate sweeps would be the same data three times,
     // and Hyros has no day grouping, so each day is its own call.
     say('Reading the daily strip from Meta');
-    var dailyAll = await metaDaily(widest, today);
+    var both = await Promise.all([hourlyRows(widest, today), metaDayLevel(widest, today)]);
+    var hourly = both[0], dayLevel = both[1];
+    var dailyAll = metaDaily(hourly, dayLevel, widest, today);
 
     var dayCount = dayDiff(widest, today) + 1;
     var hyDailyAll = null;
     if (dayCount <= 31) {
-      var idsByDay = await metaCampaignDays(widest, today);
       hyDailyAll = {};
       for (var i = 0; i < dayCount; i++) {
         var d = addDays(widest, i);
-        var dayIds = idsByDay[d] || [];
+        var dayIds = (dayLevel[d] || {}).ids || [];
         if (!dayIds.length) { hyDailyAll[d] = 0; continue; }
         say('Reading registrations day by day from Hyros (' + (i + 1) + ' of ' + dayCount + ')');
         var rows = await hyrosCall('facebook_campaign', dayIds, d, d);
@@ -709,7 +766,7 @@
     };
 
     say('Reading the open week');
-    var week = await weekCycle(liveIds, wb.opened, wb.closed, now, subs);
+    var week = await weekCycle(liveIds, wb.opened, wb.closed, now, subs, hourly, dayLevel);
 
     return {
       now: now, today: todayBox, week: week, windows: windows, ghl_ok: !!subs,
@@ -794,6 +851,9 @@
           + 'own timestamps, so the boundary is exact on both sides.';
     }
     box.classList.toggle('week-open', !!w.closing_now);
+    if (window.paintPace) {
+      window.paintPace(w.spend, w.total_hours ? w.elapsed_hours / w.total_hours : 0);
+    }
   }
 
   /** Set the five stat spans inside a featured card. */
@@ -1005,6 +1065,7 @@
     }
 
     paintCharts(key, w.daily);
+    if (window.foldRows) window.foldRows();
   }
 
   /* ------------------------------------------------------------- the bars */

@@ -39,6 +39,7 @@ on:
     paths:
       - pull.py
       - live.js
+      - theme.css
       - build.py
       - fonts/**
       - brand/**
@@ -85,7 +86,11 @@ jobs:
       # Downscaled ad creatives, carried between runs so only new ads download.
       - uses: actions/cache@v4
         with:
-          path: creative-cache
+          # data/ rides along so each pull can carry over the creatives it resolved
+          # last time instead of re-reading all 1,100 ads from Meta every half hour.
+          path: |
+            creative-cache
+            data
           key: creative-cache-${{ github.run_id }}
           restore-keys: |
             creative-cache-
@@ -107,7 +112,7 @@ jobs:
       # page now does, and it still stated registrations the old Hyros way, so it stopped
       # being published on 2026-09-07 rather than left contradicting the dashboard.
       - name: Assemble the site
-        run: mkdir -p _site && cp index.html robots.txt _site/
+        run: mkdir -p _site && cp -r index.html robots.txt creatives _site/
 
       - uses: actions/upload-pages-artifact@v3
         with:

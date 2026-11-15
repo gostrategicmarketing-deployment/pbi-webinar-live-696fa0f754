@@ -25,6 +25,8 @@ import os
 import random
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from time import sleep
 import urllib.parse
 from datetime import date, datetime, time, timedelta, timezone
@@ -132,6 +134,30 @@ KEEP_SNAPSHOTS = 48
 # not as a broken pull. Measured at 0.29% on link clicks, 0% on spend and leads.
 RECON_TOLERANCE_PCT = 1.0
 
+# Requests in flight, per service (2026-11-15). The pull used to be one thread asking for
+# one thing at a time and took 3 to 4 minutes; independent reads now overlap. Meta's cap
+# is deliberately low: the token's app is on the development tier, whose per-account
+# budget is CPU time, and six heavy insights reads at once is how that budget is tripped.
+_META_GATE = threading.BoundedSemaphore(3)
+_HYROS_GATE = threading.BoundedSemaphore(6)
+HYROS_THREADS = 6
+
+# This week's spend target and cost-per-registration ceiling, for the pace bar in the
+# page header. Owned by the budget monitor's config.json; these are only the fallback
+# for the deploy checkout, where that folder does not exist.
+BUDGET_CONFIG = HERE.parent / "2026-10-07 - Webinar Budget Monitor" / "config.json"
+WEEKLY_TARGET_FALLBACK = 4000
+CPL_MAX_FALLBACK = 20
+
+
+def targets():
+    """(weekly spend target, cost-per-registration ceiling)."""
+    try:
+        c = json.loads(BUDGET_CONFIG.read_text())
+        return float(c["weekly_target"]), float(c["cpl_max"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return float(WEEKLY_TARGET_FALLBACK), float(CPL_MAX_FALLBACK)
+
 
 def token():
     """Env first so CI can inject a secret; the local file is the developer fallback."""
@@ -222,9 +248,10 @@ def curl(url, tries=5):
     """
     last, throttled = "", False
     for attempt in range(tries):
-        p = subprocess.run(
-            ["curl", "-sS", "--max-time", "90", "-w", "\n%{http_code}", url],
-            capture_output=True, text=True)
+        with _META_GATE:      # only the attempt is held; a retry's backoff waits outside
+            p = subprocess.run(
+                ["curl", "-sS", "--max-time", "90", "-w", "\n%{http_code}", url],
+                capture_output=True, text=True)
 
         if p.returncode == 0:
             body, _, tail = p.stdout.rpartition("\n")
@@ -328,40 +355,115 @@ def insights(level, since, until, extra_fields=""):
     })
 
 
-def daily(since, until):
-    # Meta's day-level rows (time_increment=1, account or campaign level) started
-    # returning spend "0" on 2026-10-21 while link clicks stayed right. Hourly buckets
-    # still carry the real spend, so the day is the sum of its hours.
-    rows = get_all(f"{ACCOUNT}/insights", {
+# Two reads of the same days, because Meta has now zeroed each of them once:
+#
+#   2026-10-21  day-level rows (time_increment=1) returned spend "0" while link clicks
+#               stayed right; the hourly buckets still carried the real spend.
+#   2026-11-14  the reverse. From the 21:00 bucket on, every hourly row came back with
+#               spend 0, impressions 0 and link clicks 0 (its `actions` intact), while
+#               the campaign-level day rows were right. The page showed $0.00 spent on
+#               a day with $378 of delivery, and the week ran about $480 short.
+#
+# Neither read fails loudly when it goes wrong: it answers 200 with zeroes. So every
+# day is read both ways and each metric takes the larger figure. A zeroed source can only
+# under-read, never over-read, and on a healthy day the two agree exactly.
+_HOURLY = {}        # (since, until) -> rows
+_DAYROWS = {}       # (since, until) -> rows
+_CACHE_LOCK = threading.Lock()
+DAY_KEYS = ("spend", "clicks", "form", "page")
+
+
+def _cached(cache, since, until, read):
+    """Serve a date range out of any wider range already read, else read it."""
+    with _CACHE_LOCK:
+        for (s0, u0), rows in cache.items():
+            if s0 <= since and until <= u0:
+                return [r for r in rows if since <= r["date_start"] <= until]
+    rows = read()
+    with _CACHE_LOCK:
+        cache[(since, until)] = rows
+    return rows
+
+
+def _scope():
+    return json.dumps([{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}])
+
+
+def hourly_rows(since, until):
+    """Account-level hourly buckets for whole days since..until (ISO dates)."""
+    return _cached(_HOURLY, since, until, lambda: get_all(f"{ACCOUNT}/insights", {
         "level": "account",
         "fields": "spend,inline_link_clicks,actions",
         "breakdowns": "hourly_stats_aggregated_by_advertiser_time_zone",
-        "filtering": json.dumps(
-            [{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}]
-        ),
+        "filtering": _scope(),
         "time_range": json.dumps({"since": since, "until": until}),
         "time_increment": 1,
         "limit": 500,
-    })
-    days = {}
-    for r in rows:
-        d = days.setdefault(r["date_start"], {"spend": 0.0, "clicks": 0, "form": 0, "page": 0})
-        form, page = reg_parts(r)
-        d["spend"] += num(r, "spend")
-        d["clicks"] += int(num(r, "inline_link_clicks"))
-        d["form"] += form
-        d["page"] += page
-    out = []
-    for day in sorted(days):
-        d = days[day]
+    }))
+
+
+def campaign_day_rows(since, until):
+    """One row per campaign per day it delivered, with that day's own figures."""
+    return _cached(_DAYROWS, since, until, lambda: get_all(f"{ACCOUNT}/insights", {
+        "level": "campaign",
+        "fields": "campaign_id,spend,inline_link_clicks,actions",
+        "filtering": _scope(),
+        "time_range": json.dumps({"since": since, "until": until}),
+        "time_increment": 1,
+        "limit": 500,
+    }))
+
+
+def _row_figures(r):
+    form, page = reg_parts(r)
+    return {"spend": num(r, "spend"), "clicks": int(num(r, "inline_link_clicks")),
+            "form": form, "page": page}
+
+
+def _zero():
+    return {k: 0 for k in DAY_KEYS}
+
+
+def _short(k, hourly, daylvl):
+    """How far the hourly sum sits under the day-level figure, past rounding noise."""
+    gap = daylvl - hourly
+    floor = max(0.5, daylvl * 0.01) if k == "spend" else 0.5
+    return gap if gap > floor else 0
+
+
+def day_sources(since, until):
+    """{date: (hourly sums, day-level sums)} for every day either source has."""
+    out = {}
+    for r in hourly_rows(since, until):
+        h = out.setdefault(r["date_start"], (_zero(), _zero()))[0]
+        for k, v in _row_figures(r).items():
+            h[k] += v
+    for r in campaign_day_rows(since, until):
+        d = out.setdefault(r["date_start"], (_zero(), _zero()))[1]
+        for k, v in _row_figures(r).items():
+            d[k] += v
+    return out
+
+
+def daily(since, until):
+    src = day_sources(since, until)
+    out, patched = [], []
+    for day in sorted(src):
+        h, d = src[day]
+        if _short("spend", h["spend"], d["spend"]) or _short("clicks", h["clicks"], d["clicks"]):
+            patched.append(day)
         out.append({
             "date": day,
-            "spend": round(d["spend"], 2),
-            "link_clicks": d["clicks"],
-            "meta_lead_form": d["form"],
-            "meta_page_optin": d["page"],
+            "spend": round(max(h["spend"], d["spend"]), 2),
+            "link_clicks": max(h["clicks"], d["clicks"]),
+            "meta_lead_form": max(h["form"], d["form"]),
+            "meta_page_optin": max(h["page"], d["page"]),
             "leads": 0,
         })
+    if patched:
+        print(f"        meta: hourly buckets under-read spend or clicks on {len(patched)} day(s) "
+              f"({patched[0]}..{patched[-1]}); the day-level rows were used for those",
+              flush=True)
     hy = hyros_daily(since, until)
     for r in out:
         r["leads"] = hy.get(r["date"], 0)
@@ -369,22 +471,9 @@ def daily(since, until):
 
 
 def campaign_ids_by_day(since, until):
-    """{date: [campaign_id, ...]} for the range, in ONE Meta read.
-
-    Asking day by day would be a Graph round trip per day; `time_increment=1` at campaign
-    level returns the same thing in a single call.
-    """
-    rows = get_all(f"{ACCOUNT}/insights", {
-        "level": "campaign",
-        "fields": "campaign_id",
-        "filtering": json.dumps(
-            [{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}]),
-        "time_range": json.dumps({"since": since, "until": until}),
-        "time_increment": 1,
-        "limit": 500,
-    })
+    """{date: [campaign_id, ...]} for the range, from the shared day-level read."""
     out = {}
-    for r in rows:
+    for r in campaign_day_rows(since, until):
         out.setdefault(r["date_start"], []).append(str(r["campaign_id"]))
     return out
 
@@ -396,7 +485,7 @@ def delivering_campaign_ids(since, until):
     Selecting by ACTIVE status instead silently drops a campaign that has since been
     paused while its spend still lands in the totals.
     """
-    return [str(r["campaign_id"]) for r in insights("campaign", since, until)]
+    return sorted({str(r["campaign_id"]) for r in campaign_day_rows(since, until)})
 
 
 def hyros_key():
@@ -424,10 +513,11 @@ def hyros_call(level, ids, since, until):
     # is printed so a run of silent zeroes is traceable in the log.
     reason = "no attempt made"
     for attempt in range(3):
-        out = subprocess.run(
-            ["curl", "-sS", "--max-time", "60", "-w", "\n%{http_code}",
-             "-H", f"API-Key: {key}", f"{HYROS_API}/attribution?{params}"],
-            capture_output=True, text=True)
+        with _HYROS_GATE:
+            out = subprocess.run(
+                ["curl", "-sS", "--max-time", "60", "-w", "\n%{http_code}",
+                 "-H", f"API-Key: {key}", f"{HYROS_API}/attribution?{params}"],
+                capture_output=True, text=True)
         if out.returncode != 0:
             reason = (out.stderr or "").strip()[:120] or f"curl exit {out.returncode}"
         else:
@@ -449,13 +539,17 @@ def hyros_call(level, ids, since, until):
 def hyros_by_id(level, ids, since, until, batch=20):
     """Hyros wants real IDs and rejects `ids=ALL`, so ad reads go in batches."""
     out = {}
-    for i in range(0, len(ids), batch):
-        for r in hyros_call(level, ids[i:i + batch], since, until):
-            out[str(r.get("id"))] = {
-                "leads": int(r.get("leads") or 0),
-                "cost": round(float(r.get("cost") or 0), 2),
-                "clicks": int(r.get("clicks") or 0),
-            }
+    chunks = [ids[i:i + batch] for i in range(0, len(ids), batch)]
+    if not chunks:
+        return out
+    with ThreadPoolExecutor(HYROS_THREADS) as ex:
+        for rows in ex.map(lambda c: hyros_call(level, c, since, until), chunks):
+            for r in rows:
+                out[str(r.get("id"))] = {
+                    "leads": int(r.get("leads") or 0),
+                    "cost": round(float(r.get("cost") or 0), 2),
+                    "clicks": int(r.get("clicks") or 0),
+                }
     return out
 
 
@@ -474,16 +568,17 @@ def hyros_daily(since, until, cap=31):
     if days > cap:
         return {}
     by_day = campaign_ids_by_day(since, until)
-    out = {}
-    for i in range(days):
-        day = (d0 + timedelta(days=i)).isoformat()
+    all_days = [(d0 + timedelta(days=i)).isoformat() for i in range(days)]
+
+    def one(day):
         ids = by_day.get(day, [])
         if not ids:
-            out[day] = 0
-            continue
-        rows = hyros_call("facebook_campaign", ids, day, day)
-        out[day] = sum(int(r.get("leads") or 0) for r in rows)
-    return out
+            return 0
+        return sum(int(r.get("leads") or 0)
+                   for r in hyros_call("facebook_campaign", ids, day, day))
+
+    with ThreadPoolExecutor(HYROS_THREADS) as ex:
+        return dict(zip(all_days, ex.map(one, all_days)))
 
 
 def hyros_range(campaign_ids, since, until):
@@ -612,50 +707,83 @@ def ghl_optins(opened, closed):
     return len({who for at, who in subs if opened <= at < closed})
 
 
-def creatives(ad_ids):
+def _creative_chunk(chunk):
+    out = {}
+    d = get("", {
+        "ids": ",".join(chunk),
+        "fields": "id,name,effective_status,creative{id,image_url,thumbnail_url,"
+                  "object_type,video_id,object_story_id,effective_object_story_id,"
+                  "object_story_spec,body,title}",
+    })
+    for ad_id, ad in d.items():
+        cr = ad.get("creative", {}) or {}
+        oss = cr.get("object_story_spec", {}) or {}
+        video_id = cr.get("video_id") or (oss.get("video_data", {}) or {}).get("video_id")
+        is_video = bool(video_id) or cr.get("object_type") == "VIDEO"
+
+        story = cr.get("effective_object_story_id") or cr.get("object_story_id") or ""
+        permalink = None
+        if "_" in story:
+            page_id, post_id = story.split("_", 1)
+            permalink = f"https://www.facebook.com/{page_id}/posts/{post_id}"
+
+        # A video ad's still is the poster frame Meta already serves for it, so a
+        # video card looks like the ad rather than like a blank tile.
+        poster = cr.get("image_url") or (oss.get("video_data", {}) or {}).get("image_url") \
+            or cr.get("thumbnail_url")
+
+        out[ad_id] = {
+            "status": ad.get("effective_status"),
+            "format": "VIDEO" if is_video else "IMAGE",
+            "video_id": video_id,
+            "image_url": poster,
+            "permalink": permalink,
+            "headline": cr.get("title") or (oss.get("video_data", {}) or {}).get("title"),
+            "body": cr.get("body") or (oss.get("video_data", {}) or {}).get("message"),
+        }
+    return out
+
+
+def creatives(ad_ids, known=None, refresh=()):
     """Creative image, format, and the live post link, so every ad opens on Facebook.
 
     Format matters because the dashboard ranks images and videos in separate blocks.
     A creative is VIDEO when Meta gives it a video_id or types it VIDEO; everything
     else is treated as a still. Video engagement is deliberately not collected: video
     ads are judged on the same five metrics as every other ad.
+
+    `known` is the previous snapshot's creative store. Since launch the page lists every
+    ad that ever delivered (1,129 by 2026-11-15) and the creative read with its
+    `creative{...}` expansion is the most expensive call this pull makes, so asking for
+    all of them every run spent most of the app's CPU budget re-reading ads that stopped
+    weeks ago. Only ads in `refresh` (the ones that delivered in the trailing week), ads
+    never seen before, and ads that came back without an image are read again.
     """
-    out = {}
-    for i in range(0, len(ad_ids), 40):
-        chunk = ad_ids[i:i + 40]
-        d = get("", {
-            "ids": ",".join(chunk),
-            "fields": "id,name,effective_status,creative{id,image_url,thumbnail_url,"
-                      "object_type,video_id,object_story_id,effective_object_story_id,"
-                      "object_story_spec,body,title}",
-        })
-        for ad_id, ad in d.items():
-            cr = ad.get("creative", {}) or {}
-            oss = cr.get("object_story_spec", {}) or {}
-            video_id = cr.get("video_id") or (oss.get("video_data", {}) or {}).get("video_id")
-            is_video = bool(video_id) or cr.get("object_type") == "VIDEO"
-
-            story = cr.get("effective_object_story_id") or cr.get("object_story_id") or ""
-            permalink = None
-            if "_" in story:
-                page_id, post_id = story.split("_", 1)
-                permalink = f"https://www.facebook.com/{page_id}/posts/{post_id}"
-
-            # A video ad's still is the poster frame Meta already serves for it, so a
-            # video card looks like the ad rather than like a blank tile.
-            poster = cr.get("image_url") or (oss.get("video_data", {}) or {}).get("image_url") \
-                or cr.get("thumbnail_url")
-
-            out[ad_id] = {
-                "status": ad.get("effective_status"),
-                "format": "VIDEO" if is_video else "IMAGE",
-                "video_id": video_id,
-                "image_url": poster,
-                "permalink": permalink,
-                "headline": cr.get("title") or (oss.get("video_data", {}) or {}).get("title"),
-                "body": cr.get("body") or (oss.get("video_data", {}) or {}).get("message"),
-            }
+    known = known or {}
+    refresh = set(refresh)
+    out = {a: known[a] for a in ad_ids
+           if a in known and a not in refresh and known[a].get("image_url")
+           and known[a].get("format")}
+    want = [a for a in ad_ids if a not in out]
+    chunks = [want[i:i + 40] for i in range(0, len(want), 40)]
+    if chunks:
+        with ThreadPoolExecutor(3) as ex:
+            for got in ex.map(_creative_chunk, chunks):
+                out.update(got)
+    print(f"  creatives: {len(want)} read from Meta, {len(ad_ids) - len(want)} carried "
+          f"over from the last snapshot", flush=True)
     return out
+
+
+def last_snapshot():
+    """The newest snapshot on disk, or {} when there is none or it will not parse."""
+    snaps = sorted((HERE / "data").glob("*_webinar_snapshot.json"))
+    if not snaps:
+        return {}
+    try:
+        return json.loads(snaps[-1].read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 def metrics(spend, link_clicks, leads, meta_form=0, meta_page=0):
@@ -854,47 +982,94 @@ def week_bounds(now):
     return boundary(noon), boundary(noon + timedelta(days=7))
 
 
-def meta_instant_range(opened, closed):
+def meta_range(opened, closed):
     """Spend, link clicks and both registration halves between two instants.
 
     Day-level insights cannot answer a noon boundary, so this reads the 24 hourly buckets
     per day and keeps the ones inside the window. The buckets are labelled in the ad
-    account's own timezone, which is what `date_start` is keyed to as well. Meta returns
-    `actions` per bucket and they sum to the day figure exactly, so registrations land on
-    the noon boundary as precisely as spend does.
+    account's own timezone, which is what `date_start` is keyed to as well.
+
+    Each day is then checked against Meta's day-level figure for the same day (see the
+    note above hourly_rows: either read can come back zeroed). Where the hourly buckets
+    fall short of the day:
+
+      a day wholly inside the window   takes the shortfall in full, which is exact: the
+                                       day's total is known and all of it is in range
+      a day the window cuts through    takes the shortfall in proportion to the hours of
+                                       that day inside the window. That is an estimate,
+                                       the only one on the page, and the result says so
+                                       (`estimated`) so the page can say so too.
     """
     o = opened.astimezone(ACCOUNT_TZ)
     c = closed.astimezone(ACCOUNT_TZ)
-    rows = get_all(f"{ACCOUNT}/insights", {
-        "level": "account",
-        "fields": "spend,inline_link_clicks,actions",
-        "breakdowns": "hourly_stats_aggregated_by_advertiser_time_zone",
-        "filtering": json.dumps(
-            [{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}]),
-        "time_range": json.dumps({"since": o.date().isoformat(), "until": c.date().isoformat()}),
-        "time_increment": 1,
-        "limit": 500,
-    })
-    spend = 0.0
-    clicks = 0
-    hours = 0
-    form = 0
-    page = 0
-    for r in rows:
+    since, until = o.date().isoformat(), c.date().isoformat()
+    now = datetime.now(ACCOUNT_TZ)
+
+    inside, whole_day, hours = {}, {}, 0
+    for r in hourly_rows(since, until):
         bucket = r.get("hourly_stats_aggregated_by_advertiser_time_zone", "")
         try:
             hour = int(bucket[:2])
         except ValueError:
             continue
-        stamp = datetime.combine(date.fromisoformat(r["date_start"]), time(hour), ACCOUNT_TZ)
+        day = r["date_start"]
+        fig = _row_figures(r)
+        allday = whole_day.setdefault(day, _zero())
+        for k in DAY_KEYS:
+            allday[k] += fig[k]
+        stamp = datetime.combine(date.fromisoformat(day), time(hour), ACCOUNT_TZ)
         if o <= stamp < c:
-            spend += num(r, "spend")
-            clicks += int(num(r, "inline_link_clicks"))
-            f, p = reg_parts(r)
-            form += f
-            page += p
+            ins = inside.setdefault(day, _zero())
+            for k in DAY_KEYS:
+                ins[k] += fig[k]
             hours += 1
-    return round(spend, 2), clicks, hours, form, page
+
+    day_level = {}
+    for r in campaign_day_rows(since, until):
+        d = day_level.setdefault(r["date_start"], _zero())
+        for k, v in _row_figures(r).items():
+            d[k] += v
+
+    tot = _zero()
+    patched, estimated = [], []
+    for day in sorted(set(inside) | set(day_level)):
+        d0 = datetime.combine(date.fromisoformat(day), time(0), ACCOUNT_TZ)
+        d1 = d0 + timedelta(days=1)
+        ran_to = min(d1, now)                      # how much of this day has happened
+        lo, hi = max(o, d0), min(c, ran_to)
+        if hi <= lo:
+            continue
+        # Whole when nothing of the day (so far) falls outside the window. A minute's
+        # slack on the close: the caller's "now" is a moment older than this one.
+        whole = o <= d0 and c >= ran_to - timedelta(minutes=10)
+        share = 1.0 if whole else (hi - lo) / (ran_to - d0)
+        ins = inside.get(day, _zero())
+        allday = whole_day.get(day, _zero())
+        dl = day_level.get(day, _zero())
+        for k in DAY_KEYS:
+            gap = _short(k, allday[k], dl[k])
+            tot[k] += ins[k] + gap * share
+            if gap and k in ("spend", "clicks"):
+                if day not in patched:
+                    patched.append(day)
+                if not whole and day not in estimated:
+                    estimated.append(day)
+
+    return {
+        "spend": round(tot["spend"], 2),
+        "clicks": int(round(tot["clicks"])),
+        "hours": hours,
+        "form": int(round(tot["form"])),
+        "page": int(round(tot["page"])),
+        "patched_days": patched,
+        "estimated_days": estimated,
+    }
+
+
+def meta_instant_range(opened, closed):
+    """meta_range() as the tuple older callers unpack."""
+    m = meta_range(opened, closed)
+    return m["spend"], m["clicks"], m["hours"], m["form"], m["page"]
 
 
 def week_cycle(opened, closed, now, label):
@@ -904,7 +1079,9 @@ def week_cycle(opened, closed, now, label):
     api_close = min(closed, now)
     closing_now = closed > now
 
-    spend, clicks, hours, form, page = meta_instant_range(opened, api_close)
+    m = meta_range(opened, api_close)
+    spend, clicks, hours, form, page = (m["spend"], m["clicks"], m["hours"],
+                                        m["form"], m["page"])
 
     # Registrations are Hyros over the same instants. Hyros takes an offset-bearing
     # timestamp, so the noon boundary is exact on its side too; a naive local time is
@@ -942,6 +1119,10 @@ def week_cycle(opened, closed, now, label):
         "elapsed_hours": int((api_close - opened).total_seconds() // 3600),
         "total_hours": int((closed - opened).total_seconds() // 3600),
         "buckets": hours,
+        # Days where Meta's hourly buckets came back short and the day-level figure was
+        # used instead; `estimated` only when one of them sits on the cycle's boundary.
+        "patched_days": m["patched_days"],
+        "estimated_days": m["estimated_days"],
         "tz_abbrev": opened.strftime("%Z"),
         "spend": spend,
         "link_clicks": clicks,
@@ -954,7 +1135,7 @@ def week_cycle(opened, closed, now, label):
 
 def previous_weeks(opened, now):
     """Completed cycles before the open one, newest first, back to the program launch."""
-    out = []
+    spans = []
     launch = date.fromisoformat(WINDOW_START)
     # Walk the nominal Monday noons, then map each through boundary(), so an early
     # opening shortens the cycle before it instead of shifting every later one.
@@ -963,10 +1144,12 @@ def previous_weeks(opened, now):
         cur = cur - timedelta(days=7)
         if boundary(cur + timedelta(days=7)).astimezone(ACCOUNT_TZ).date() <= launch:
             break                       # cycle closed before the program existed
-        w = week_cycle(boundary(cur), boundary(cur + timedelta(days=7)), now, "Previous week")
-        if w["spend"] or w["leads"]:
-            out.append(w)
-    return out
+        spans.append((boundary(cur), boundary(cur + timedelta(days=7))))
+    if not spans:
+        return []
+    with ThreadPoolExecutor(len(spans)) as ex:
+        weeks = list(ex.map(lambda sp: week_cycle(sp[0], sp[1], now, "Previous week"), spans))
+    return [w for w in weeks if w["spend"] or w["leads"]]
 
 
 def prune(data_dir):
@@ -1007,17 +1190,25 @@ def main():
         def back(days):
             return max(WINDOW_START, (today - timedelta(days=days - 1)).isoformat())
 
-        windows = {
-            "3d": pull_window(
-                back(3), today.isoformat(), "Last 3 days",
-                "The trailing three days: what the account is doing right now."),
-            "7d": pull_window(
-                back(7), today.isoformat(), "Last 7 days",
-                "The trailing seven days, matching the weekly webinar cadence."),
-            "launch": pull_window(
-                WINDOW_START, today.isoformat(), "Since launch",
-                "Everything since the weekly webinar program went live."),
+        # One hourly read and one day-level read over the widest span; every window,
+        # the open week and the previous weeks are then cut from those two answers
+        # instead of each asking Meta for its own overlapping slice (ten hourly reads
+        # and nine campaign reads a run, before 2026-11-15).
+        hourly_rows(WINDOW_START, today.isoformat())
+        campaign_day_rows(WINDOW_START, today.isoformat())
+        ghl_submissions()
+
+        specs = {
+            "3d": (back(3), today.isoformat(), "Last 3 days",
+                   "The trailing three days: what the account is doing right now."),
+            "7d": (back(7), today.isoformat(), "Last 7 days",
+                   "The trailing seven days, matching the weekly webinar cadence."),
+            "launch": (WINDOW_START, today.isoformat(), "Since launch",
+                       "Everything since the weekly webinar program went live."),
         }
+        with ThreadPoolExecutor(len(specs)) as ex:
+            futs = {k: ex.submit(pull_window, *v) for k, v in specs.items()}
+            windows = {k: f.result() for k, f in futs.items()}
         # The funnel runs on a weekly cycle, so the week is the honest default: three days
         # is a spot check and since-launch flattens this week into the average of all of
         # them. It also sits between the other two, one click from either.
@@ -1026,7 +1217,8 @@ def main():
     # One creative store shared by every window: the same ad appears in both, and
     # inlining its image twice would double the page for nothing.
     ad_ids = sorted({a["ad_id"] for w in windows.values() for a in w["ads"]})
-    cr = creatives(ad_ids)
+    recent = {a["ad_id"] for a in windows.get("7d", {}).get("ads", [])}
+    cr = creatives(ad_ids, last_snapshot().get("creatives"), recent)
     fmt = {}
     for aid in ad_ids:
         fmt[aid] = cr.get(aid, {}).get("format", "IMAGE")
@@ -1069,6 +1261,27 @@ def main():
         "source": REG_SOURCE,
         "fetched_at": datetime.now(ACCOUNT_TZ).isoformat(timespec="seconds"),
     }
+
+    # Yesterday, whole, on the same definition: what today is read against.
+    yday = today - timedelta(days=1)
+    y_row = next((d for d in windows[default_window]["daily"]
+                  if d["date"] == yday.isoformat()), None)
+    yesterday = None
+    if y_row:
+        y_open = datetime.combine(yday, time(0), ACCOUNT_TZ)
+        y_ghl = ghl_optins(y_open, day_open)
+        y_leads = y_ghl + y_row["meta_lead_form"] if y_ghl is not None else None
+        yesterday = {
+            "date": yday.isoformat(),
+            "spend": y_row["spend"],
+            "link_clicks": y_row["link_clicks"],
+            "cost_per_link_click": (round(y_row["spend"] / y_row["link_clicks"], 2)
+                                    if y_row["link_clicks"] else None),
+            "leads": y_leads,
+            "cost_per_lead": round(y_row["spend"] / y_leads, 2) if y_leads else None,
+            "conv_rate": (round(y_leads / y_row["link_clicks"] * 100, 2)
+                          if y_row["link_clicks"] and y_leads is not None else None),
+        }
 
     opened, closed = week_bounds(now)
     wk = week_cycle(opened, closed, now, "This week")
@@ -1114,6 +1327,8 @@ def main():
             "pulled_at": now.isoformat(timespec="seconds"),
             "pulled_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "default_window": default_window,
+            "weekly_target": targets()[0],
+            "cpl_max": targets()[1],
             "campaigns_matched": [
                 {"id": c["id"], "name": c["name"], "status": c["effective_status"],
                  "created": c["created_time"][:10]}
@@ -1121,6 +1336,7 @@ def main():
             ],
         },
         "today": todays,
+        "yesterday": yesterday,
         "week": wk,
         "prev_weeks": prev,
         "creatives": cr,
@@ -1130,7 +1346,7 @@ def main():
     data_dir = HERE / "data"
     data_dir.mkdir(exist_ok=True)
     out = data_dir / f"{now:%Y-%m-%dT%H}_webinar_snapshot.json"
-    out.write_text(json.dumps(snap, indent=1))
+    out.write_text(json.dumps(snap, separators=(",", ":")))
     dropped = prune(data_dir)
     print(f"  wrote {out.relative_to(HERE)}" + (f"  (pruned {dropped} old)" if dropped else ""))
 

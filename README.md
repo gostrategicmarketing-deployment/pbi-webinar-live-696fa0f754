@@ -11,7 +11,67 @@ python3 refresh.py     # pull Meta, rebuild, publish live   <- the one command
 python3 serve.py       # local dashboard at :7771 with a working Refresh button
 ```
 
-Or double-click **`refresh.command`** in Finder.
+Or double-click **`refresh.command`** in Finder. `build.py` needs Pillow, which lives in
+this folder's `.venv` (`.venv/bin/python build.py`); `serve.py` started through
+`.claude/launch.json` already runs on it, and `refresh.py` uses whichever Python started it.
+
+## 2026-11-15: wrong spend, slow refresh, 37 MB page, restyle
+
+Phil: "optimize this dashboard and figure out why it isn't working right", then "improve
+it like the dashboard running for merry and booked". Four things were wrong.
+
+**1. Spend read $0.00 (the real fault).** From the 21:00 Pacific bucket on 2026-11-14,
+Meta's hourly breakdown returned spend 0, impressions 0 and link clicks 0 on every row
+while answering 200 with its `actions` intact. The page takes spend from those buckets
+(the 2026-10-21 fix, when it was the *day-level* rows that came back zeroed), so on
+11-15 it showed **$0.00 spent today against $381 of delivery, and the week $484 short**
+($3,334 for $3,818). The published page and the budget monitor read the same way.
+
+Fix: every day is now read from **both** sources, hourly buckets and campaign-level day
+rows, and each metric takes the larger (`day_sources()`, `daily()`, `meta_range()` in
+`pull.py`; `metaDayLevel()`, `metaDaily()`, `metaInstantRange()` in `live.js`). A zeroed
+read can only under-count, and on a healthy day the two agree to the cent. For the
+noon-to-noon week, a short day that sits wholly inside the cycle takes its day total
+(exact); a short day the cycle cuts through is split by hours and the week box prints an
+**Estimate** flag (`estimated_days` in the snapshot). Check after the fix: the seven daily
+bars sum to $4,008.76, the same as the ad rows for that window.
+
+**2. Refresh took 3 to 4 minutes behind a button that said "a few seconds".** `pull.py`
+was one thread making about 190 requests. Now: one hourly read and one day-level read
+over the widest span serve every window, the open week and the six previous weeks (was
+ten hourly and nine campaign reads); Hyros batches and days run six at a time; the three
+windows run together; and the creative read, the most expensive Meta call, is skipped for
+ads already resolved in the last snapshot unless they delivered in the trailing week
+(175 read, 954 carried over, on the first run). Measured **193 s before, 73 s after**,
+with far less of the app's Meta CPU budget spent. Meta requests in flight are capped at 3
+(`_META_GATE`) because the token's app is on the development tier.
+
+`serve.py` no longer holds the button's request open: `POST /refresh` answers 202 and
+works in the background, `GET /status` reports the step, and the page polls it and
+reloads when the build lands. A page opened onto a build more than 30 minutes old starts
+a refresh by itself (`/refresh?auto=1`, which does not dispatch the cloud run).
+
+**3. The page was 37 MB.** Every creative was inlined as base64, 2.7 MB when the program
+had 80 ads; Since launch lists 1,129. `build.py` now writes them to `creatives/` beside
+the page (372 distinct files, 9 MB) and the page loads them lazily: **2.1 MB of HTML**,
+two images fetched on open instead of 1,131. Ad copy is stored once and referenced by
+index, and Every ad shows 50 rows with a "Show all" button (`ROWS_SHOWN`).
+
+**4. Look.** Same system as the Merry & Booked dashboard: PBI's live-site fonts loaded
+from PBI's server, navy header, Livid Grey ground, white scoreboard cards. The CSS is
+`theme.css`, injected by `build.py` (edit it there, not in `PAGE`). New on the page: a
+pace bar in the header (week spend against `weekly_target`, with how much of the week has
+gone), "Yesterday" under each of today's cards, "Last week, full" under each of this
+week's, and the Method notes folded away. The brand-palette colophon is gone.
+
+`weekly_target` and `cpl_max` come from `../2026-10-07 - Webinar Budget Monitor/config.json`
+($4,000 and $20 on 2026-11-15) and ride in the snapshot's `meta`; the deploy checkout has
+no such folder, so `WEEKLY_TARGET_FALLBACK` in `pull.py` has to be kept in step by hand.
+
+**Not yet published.** The live Pages copy still runs the old `pull.py`, so it still
+under-reads spend. Publishing needs `pull.py`, `build.py`, `live.js`, `theme.css` copied
+into `.deploy/` and one workflow change, because the site is no longer one file:
+`cp -r index.html robots.txt creatives _site/`, plus `theme.css` in the push `paths`.
 
 ## The page, top to bottom
 
@@ -190,7 +250,7 @@ build + deploy in the cloud (`build_type=workflow`; see the Schedule section).
 
 | Where | What Refresh does | How current |
 |---|---|---|
-| `serve.py` | POSTs `/refresh`: pull, rebuild, publish, reload | now |
+| `serve.py` | POSTs `/refresh`: pull, rebuild, publish in the background; the page polls `/status` and reloads (about a minute) | now; a page opened onto a build over 30 minutes old refreshes itself |
 | Published, **live data on** | calls Meta **from the browser** and repaints in place | now |
 | Published, no keys | re-checks whether a newer build has been published | as current as the last build |
 
@@ -463,8 +523,10 @@ returns an empty result for these campaigns. It is not a fallback.
 ## Branding
 
 Palette and type follow **PBI Brand Standards v1.0 (2023)**, read from the brand sheet
-rather than sampled off a page. Each colour has one job, and the colophon at the foot of
-the page doubles as the legend:
+rather than sampled off a page. **Superseded 2026-11-15** by the live-site look in
+`theme.css` (navy #2A3754, burgundy #751239, orange #FF522B, teal #38C5BA, Livid Grey
+#EAECEF; Kurdis, Gunterz and Optika loaded from PBI's own server). The table below is the
+record of the earlier build:
 
 | Colour | Hex | Pantone | Job |
 |---|---|---|---|
@@ -546,7 +608,8 @@ refresh.py      pull -> build -> dispatch cloud refresh   (what the button runs 
 refresh.command double-clickable wrapper
 serve.py        local server; makes the button real
 pull.py         Meta Graph + Hyros -> data/YYYY-MM-DDTHH_webinar_snapshot.json
-build.py        snapshot -> index.html (fonts + creatives + live.js inlined)
+build.py        snapshot -> index.html + creatives/ (live.js and theme.css inlined)
+theme.css       the page's stylesheet; class names are a contract with live.js
 live.js         the published page's live refresh: pulls Meta + Hyros in the
                 reader's browser and repaints in place. Mirrors pull.py.
 chain-watchdog.sh   restarts the refresh chain if it ever stops; does nothing
@@ -555,13 +618,15 @@ com.philglutting.pbi-webinar-chain.plist
                 launchd agent that runs the watchdog every 10 minutes
 data/           one snapshot per pull, newest KEEP_SNAPSHOTS (48) retained
 creative-cache/ downscaled ad creatives, keyed on image identity
+creatives/      the ones this build links to, copied from the cache; gitignored
 .deploy/        clone of the Pages repo: scripts, fonts, logos, and the refresh
                 workflow; the built page deploys as an artifact, never a commit
 ```
 
-Creatives are downloaded and inlined as data URIs rather than hotlinked: Meta's
-`image_url` is signed and expires within days. Each creative is inlined **once** into a JS
-map and painted into every element that references it.
+Creatives are downloaded and kept beside the page rather than hotlinked: Meta's
+`image_url` is signed and expires within days. The page holds a map of ad id to file path
+and paints it into every element that references it; the browser fetches a file only when
+its row or card is on screen. (Until 2026-11-15 they were inlined as data URIs.)
 
 Video posters have two traps, both in `build.py`:
 
@@ -581,6 +646,8 @@ square centre reduces a vertical ad to a swatch of its background colour.
 
 ## Local preview
 
-`.claude/launch.json` has a `pbi-webinar-dashboard` entry running `serve.py` on port 7771.
+`.claude/launch.json` has a `pbi-webinar-dashboard` entry running `serve.py` on port 7771
+with this folder's `.venv` Python (plain `python3` has no Pillow, so a refresh started
+under it fails at the build step).
 Previewing from a `file://` URL renders as a static snapshot that does not follow
 scrolling, and the Refresh button has nothing to talk to, so use the server.
