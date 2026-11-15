@@ -40,6 +40,7 @@ on:
       - pull.py
       - live.js
       - theme.css
+      - targets.json
       - build.py
       - fonts/**
       - brand/**

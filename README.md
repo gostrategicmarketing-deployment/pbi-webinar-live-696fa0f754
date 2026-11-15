@@ -65,13 +65,35 @@ gone), "Yesterday" under each of today's cards, "Last week, full" under each of 
 week's, and the Method notes folded away. The brand-palette colophon is gone.
 
 `weekly_target` and `cpl_max` come from `../2026-10-07 - Webinar Budget Monitor/config.json`
-($4,000 and $20 on 2026-11-15) and ride in the snapshot's `meta`; the deploy checkout has
-no such folder, so `WEEKLY_TARGET_FALLBACK` in `pull.py` has to be kept in step by hand.
+($4,000 and $20 on 2026-11-15) and ride in the snapshot's `meta`. The deploy checkout has
+no such folder, so `deploy/deploy.sh` writes the two values into `targets.json` on every
+deploy and the cloud run reads that: change the target in `config.json`, deploy, done.
+(Until the first `deploy.sh` run the cloud uses `WEEKLY_TARGET_FALLBACK` in `pull.py`.)
 
-**Not yet published.** The live Pages copy still runs the old `pull.py`, so it still
-under-reads spend. Publishing needs `pull.py`, `build.py`, `live.js`, `theme.css` copied
-into `.deploy/` and one workflow change, because the site is no longer one file:
-`cp -r index.html robots.txt creatives _site/`, plus `theme.css` in the push `paths`.
+**Published 2026-11-15** (deploy `c03b6f1`), verified on the live page.
+
+## Publishing: one command
+
+```bash
+./deploy/deploy.sh "what changed"      # publish
+./deploy/deploy.sh --dry-run           # everything except the commit and push
+```
+
+It runs `selftest.py` and stops if that fails, syncs `.deploy/` to the remote **before**
+copying anything in (Actions commits there, so the checkout is usually behind), copies the
+code, the workflow and `targets.json`, then commits and pushes. The push starts a cloud
+pull + build + deploy, which queues behind the half-hourly run in progress, so allow up
+to 30 minutes.
+
+- **The workflow's source is `deploy/refresh.yml`.** Edit it there. The copy inside
+  `.deploy/` is overwritten on every deploy, and anything else edited by hand in
+  `.deploy/` is discarded by the sync.
+- **`selftest.py`** is an offline check of the spend reconciliation: it feeds `pull.py`
+  each of Meta's two failures as fixtures (day-level zeroed, hourly zeroed, hourly zeroed
+  on a day the week cuts through) and checks the totals and the Estimate flag. No network,
+  no keys, under a second. Run it after any change to `daily()` or `meta_range()`.
+- `refresh.command` now runs on `.venv` too; under plain `python3` it pulled and then
+  failed at the build with "No module named PIL".
 
 ## The page, top to bottom
 
@@ -605,6 +627,9 @@ the split into the two halves, are printed into the page's Method note.
 
 ```
 refresh.py      pull -> build -> dispatch cloud refresh   (what the button runs locally)
+deploy/deploy.sh   publish the code to the Pages repo, self-test first
+deploy/refresh.yml the cloud workflow's source (copied into .deploy/ on deploy)
+selftest.py     offline check of the spend reconciliation
 refresh.command double-clickable wrapper
 serve.py        local server; makes the button real
 pull.py         Meta Graph + Hyros -> data/YYYY-MM-DDTHH_webinar_snapshot.json

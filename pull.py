@@ -151,12 +151,20 @@ CPL_MAX_FALLBACK = 20
 
 
 def targets():
-    """(weekly spend target, cost-per-registration ceiling)."""
-    try:
-        c = json.loads(BUDGET_CONFIG.read_text())
-        return float(c["weekly_target"]), float(c["cpl_max"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return float(WEEKLY_TARGET_FALLBACK), float(CPL_MAX_FALLBACK)
+    """(weekly spend target, cost-per-registration ceiling).
+
+    The budget monitor's config.json owns both. deploy/deploy.sh copies the two values
+    into targets.json beside this file on every deploy, which is what the cloud run
+    reads, so changing the target is one edit to config.json and one deploy rather than
+    a constant here to remember. The constants are the last resort only.
+    """
+    for f in (BUDGET_CONFIG, HERE / "targets.json"):
+        try:
+            c = json.loads(f.read_text())
+            return float(c["weekly_target"]), float(c["cpl_max"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return float(WEEKLY_TARGET_FALLBACK), float(CPL_MAX_FALLBACK)
 
 
 def token():
