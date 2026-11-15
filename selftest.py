@@ -66,6 +66,80 @@ def at(day, hour):
     return datetime(y, m, d, hour, tzinfo=TZ)
 
 
+NODE_HARNESS = r"""
+const fs = require('fs');
+const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+global.window = { LIVE_CFG: job.cfg };
+global.document = { readyState: 'complete', addEventListener() {}, getElementById() { return null; },
+                    querySelector() { return null; }, querySelectorAll() { return []; } };
+global.localStorage = { getItem() { return ''; }, setItem() {}, removeItem() {} };
+(0, eval)(fs.readFileSync(process.argv[3], 'utf8'));
+const T = window.PBILive._test;
+const out = job.cases.map(function (c) {
+  const dl = {};
+  c.days.forEach(function (r) {
+    const d = dl[r.date_start] = dl[r.date_start] || { spend: 0, clicks: 0, form: 0, page: 0, ids: [] };
+    const a = {}; (r.actions || []).forEach(function (x) { a[x.action_type] = parseFloat(x.value); });
+    d.spend += parseFloat(r.spend); d.clicks += parseInt(r.inline_link_clicks, 10);
+    d.form += a[job.cfg.lead_form_action] || 0; d.page += a[job.cfg.page_optin_action] || 0;
+  });
+  return {
+    daily: T.metaDaily(c.hourly, dl, c.since, c.until),
+    ranges: c.ranges.map(function (r) {
+      return T.metaInstantRange(c.hourly, dl, new Date(r[0]), new Date(r[1]));
+    })
+  };
+});
+console.log(JSON.stringify(out));
+"""
+
+
+def parity(A, B, C):
+    """live.js mirrors pull.py by hand, and its README says the two "will quietly
+    disagree" if one changes without the other. This runs both on the same fixtures."""
+    import json
+    import tempfile
+    cases = [
+        ("healthy", healthy_hours(A) + healthy_hours(B),
+         [day_row(A, 240, 120, 24), day_row(B, 240, 120, 24)]),
+        ("hourly zeroed", healthy_hours(A, zero_from=21) + healthy_hours(B, zero_from=0),
+         [day_row(A, 240, 120, 24), day_row(B, 240, 120, 24)]),
+        ("day-level zeroed", healthy_hours(A) + healthy_hours(B),
+         [day_row(A, 0, 120, 24), day_row(B, 0, 0, 0)]),
+    ]
+    spans = [(at(A, 0), at(C, 0)), (at(A, 10), at(C, 0)), (at(A, 10), at(B, 10))]
+    job = {"cfg": {"account_id": "1", "account_tz": str(TZ), "lead_form_action": FORM,
+                   "page_optin_action": PAGE, "campaign_match": "webinar"},
+           "cases": [{"hourly": h, "days": d, "since": A, "until": B,
+                      "ranges": [[o.isoformat(), c.isoformat()] for o, c in spans]}
+                     for _, h, d in cases]}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "job.json").write_text(json.dumps(job))
+            (Path(tmp) / "harness.js").write_text(NODE_HARNESS)
+            r = subprocess.run(["node", str(Path(tmp) / "harness.js"), str(Path(tmp) / "job.json"),
+                                str(HERE / "live.js")], capture_output=True, text=True)
+    except FileNotFoundError:
+        print("  skip (no node on this machine)")
+        return
+    if r.returncode != 0:
+        check("live.js ran in node", (r.stderr or "").strip()[-200:], "")
+        return
+    js = json.loads(r.stdout)
+    for (name, h, d), got in zip(cases, js):
+        use(h, d)
+        py_daily = [(x["date"], x["spend"], x["link_clicks"], x["meta_lead_form"], x["meta_page_optin"])
+                    for x in pull.daily(A, B)]
+        js_daily = [(x["date"], x["spend"], x["link_clicks"], x["meta_lead_form"], x["meta_page_optin"])
+                    for x in got["daily"]]
+        check(f"{name}: daily", js_daily, py_daily)
+        for (o, c), jr in zip(spans, got["ranges"]):
+            m = pull.meta_range(o, c)
+            check(f"{name}: range from {o:%a %H}:00",
+                  (jr["spend"], jr["clicks"], jr["form"], jr["estimated"]),
+                  (m["spend"], m["clicks"], m["form"], bool(m["estimated_days"])))
+
+
 def main():
     A, B, C = "2026-03-02", "2026-03-03", "2026-03-04"     # a Monday, Tuesday, Wednesday
 
@@ -105,6 +179,9 @@ def main():
     use([], [])
     check("no rows, no days", pull.daily(A, B), [])
     check("empty range is zero", pull.meta_range(at(A, 0), at(B, 0))["spend"], 0.0)
+
+    print("live.js gives the same answers as pull.py")
+    parity(A, B, C)
 
     print("the other files parse")
     for f in ("pull.py", "build.py", "serve.py", "refresh.py"):

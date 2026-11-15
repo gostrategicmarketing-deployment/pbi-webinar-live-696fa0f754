@@ -1216,6 +1216,9 @@
     // Exposed so a repaint can be exercised, and inspected, without spending a pull.
     paint: paint,
     pull: pullSnapshot,
+    // The two pure functions that must match pull.py's daily() and meta_range().
+    // selftest.py runs them in node against the same fixtures and compares.
+    _test: { metaDaily: metaDaily, metaInstantRange: metaInstantRange },
     openKeyDialog: openKeyDialog,
     closeKeyDialog: closeKeyDialog,
     saveKeys: function (meta, hyros, ghl) {

@@ -92,8 +92,16 @@ to 30 minutes.
   each of Meta's two failures as fixtures (day-level zeroed, hourly zeroed, hourly zeroed
   on a day the week cuts through) and checks the totals and the Estimate flag. No network,
   no keys, under a second. Run it after any change to `daily()` or `meta_range()`.
-- `refresh.command` now runs on `.venv` too; under plain `python3` it pulled and then
-  failed at the build with "No module named PIL".
+- **`selftest.py` also checks `live.js` against `pull.py`.** It runs `live.js`'s
+  `metaDaily()` and `metaInstantRange()` in node on the same fixtures and compares them
+  with `daily()` and `meta_range()`: twelve comparisons across the healthy case and both
+  of Meta's failures. This is the first automatic check of the "it mirrors `pull.py` and
+  has to keep mirroring it" rule below. It covers the arithmetic only; the browser's
+  network calls still need keys to exercise.
+- **`refresh.py` hands itself to `.venv`** whatever Python started it, so
+  `python3 refresh.py` (what these docs, the Monday sheet-fill task and `refresh.command`
+  all say) no longer pulls for a minute and then dies at the build with
+  "No module named PIL".
 
 ## The page, top to bottom
 
