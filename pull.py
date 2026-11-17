@@ -349,15 +349,23 @@ def webinar_campaigns():
     return [c for c in rows if CAMPAIGN_MATCH in c["name"].lower()]
 
 
-def insights(level, since, until, extra_fields=""):
+# Ad-level insights silently leave out deleted and archived ads unless asked for them by
+# status. Measured 2026-11-16: Since launch summed $60,261.98 over the ad rows against
+# $65,243.89 at campaign and account level; the 75 deleted/archived ads held exactly the
+# missing $4,981.91. (`["DELETED"]` alone returns nothing; the pair returns all 75.)
+GONE_STATUSES = ["DELETED", "ARCHIVED"]
+
+
+def insights(level, since, until, extra_fields="", statuses=None):
     fields = ("campaign_id,campaign_name,spend,impressions,clicks,"
               "actions,inline_link_clicks" + extra_fields)
+    filt = [{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}]
+    if statuses:
+        filt.append({"field": "ad.effective_status", "operator": "IN", "value": statuses})
     return get_all(f"{ACCOUNT}/insights", {
         "level": level,
         "fields": fields,
-        "filtering": json.dumps(
-            [{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}]
-        ),
+        "filtering": json.dumps(filt),
         "time_range": json.dumps({"since": since, "until": until}),
         "limit": 500,
     })
@@ -397,17 +405,61 @@ def _scope():
     return json.dumps([{"field": "campaign.name", "operator": "CONTAIN", "value": CAMPAIGN_MATCH}])
 
 
-def hourly_rows(since, until):
-    """Account-level hourly buckets for whole days since..until (ISO dates)."""
-    return _cached(_HOURLY, since, until, lambda: get_all(f"{ACCOUNT}/insights", {
+def _hourly_read(since, until):
+    # `clicks` (all clicks) rides along only as a weight: since 2026-11-15 Meta's hourly
+    # buckets return inline_link_clicks 0 on every hour even when spend is intact, and
+    # all-clicks is the closest hourly proxy for where the day's link clicks fell.
+    return get_all(f"{ACCOUNT}/insights", {
         "level": "account",
-        "fields": "spend,inline_link_clicks,actions",
+        "fields": "spend,inline_link_clicks,clicks,actions",
         "breakdowns": "hourly_stats_aggregated_by_advertiser_time_zone",
         "filtering": _scope(),
         "time_range": json.dumps({"since": since, "until": until}),
         "time_increment": 1,
         "limit": 500,
-    }))
+    })
+
+
+def _repair_hourly(since, until, rows):
+    """Re-read, one day at a time, every day the wide hourly read under-reports.
+
+    Measured 2026-11-16: an hourly read spanning several days returned spend 0 on every
+    bucket from 21:00 Pacific on 11-14 onward, while the same breakdown asked for ONE day
+    (since == until) returned every bucket in full ($432.06 on 11-16, matching the day
+    row to the cent). The zeroing depends on the range asked, not on the day. Splitting
+    those days by time share instead put Monday's front-loaded spend on the wrong side of
+    the noon boundary: the open week read $197.62 for $105 of delivery, the week before
+    it $93 short. Only short days are re-read, so a healthy pull costs nothing extra.
+    """
+    if since == until:
+        return rows
+    hourly, daylvl = {}, {}
+    for r in rows:
+        hourly[r["date_start"]] = hourly.get(r["date_start"], 0) + num(r, "spend")
+    for r in campaign_day_rows(since, until):
+        daylvl[r["date_start"]] = daylvl.get(r["date_start"], 0) + num(r, "spend")
+    short = sorted(d for d, v in daylvl.items() if _short("spend", hourly.get(d, 0), v))
+    if not short:
+        return rows
+    with ThreadPoolExecutor(min(3, len(short))) as ex:
+        fresh = dict(zip(short, ex.map(lambda d: _hourly_read(d, d), short)))
+    fixed = []
+    for d in short:
+        if sum(num(r, "spend") for r in fresh[d]) > hourly.get(d, 0) + 0.005:
+            fixed.append(d)
+    if fixed:
+        keep = set(fixed)
+        rows = [r for r in rows if r["date_start"] not in keep] + \
+            [r for d in fixed for r in fresh[d]]
+        print(f"        meta: wide hourly read was short on {len(short)} day(s); re-read "
+              f"{', '.join(fixed)} one day at a time", flush=True)
+    return rows
+
+
+def hourly_rows(since, until):
+    """Account-level hourly buckets for whole days since..until (ISO dates)."""
+    return _cached(_HOURLY, since, until,
+                   lambda: _repair_hourly(since, until, _hourly_read(since, until)))
 
 
 def campaign_day_rows(since, until):
@@ -851,6 +903,10 @@ def pull_window(since, until, label, note):
     print(f"  [{label}] {since} -> {until}")
 
     ad_rows = insights("ad", since, until, ",adset_name,ad_id,ad_name")
+    seen_ads = {str(r.get("ad_id")) for r in ad_rows}
+    ad_rows += [r for r in insights("ad", since, until, ",adset_name,ad_id,ad_name",
+                                    statuses=GONE_STATUSES)
+                if str(r.get("ad_id")) not in seen_ads]
     ads = shape_ads(ad_rows)
 
     hy_ads = hyros_by_id("facebook_ad", [a["ad_id"] for a in ads], since, until)
@@ -1003,8 +1059,10 @@ def meta_range(opened, closed):
 
       a day wholly inside the window   takes the shortfall in full, which is exact: the
                                        day's total is known and all of it is in range
-      a day the window cuts through    takes the shortfall in proportion to the hours of
-                                       that day inside the window. That is an estimate,
+      a day the window cuts through    takes the share of the shortfall that
+                                       _cut_shares() places inside the window, by that
+                                       day's own hourly delivery (2026-11-16: by clock
+                                       time it was badly wrong). That is an estimate,
                                        the only one on the page, and the result says so
                                        (`estimated`) so the page can say so too.
     """
@@ -1014,6 +1072,7 @@ def meta_range(opened, closed):
     now = datetime.now(ACCOUNT_TZ)
 
     inside, whole_day, hours = {}, {}, 0
+    per_hour = {}                                  # {day: {hour: figures + all_clicks}}
     for r in hourly_rows(since, until):
         bucket = r.get("hourly_stats_aggregated_by_advertiser_time_zone", "")
         try:
@@ -1022,6 +1081,9 @@ def meta_range(opened, closed):
             continue
         day = r["date_start"]
         fig = _row_figures(r)
+        ph = per_hour.setdefault(day, {}).setdefault(hour, {"spend": 0, "all_clicks": 0})
+        ph["spend"] += fig["spend"]
+        ph["all_clicks"] += num(r, "clicks")
         allday = whole_day.setdefault(day, _zero())
         for k in DAY_KEYS:
             allday[k] += fig[k]
@@ -1050,13 +1112,20 @@ def meta_range(opened, closed):
         # Whole when nothing of the day (so far) falls outside the window. A minute's
         # slack on the close: the caller's "now" is a moment older than this one.
         whole = o <= d0 and c >= ran_to - timedelta(minutes=10)
-        share = 1.0 if whole else (hi - lo) / (ran_to - d0)
         ins = inside.get(day, _zero())
         allday = whole_day.get(day, _zero())
         dl = day_level.get(day, _zero())
+        gaps = {k: _short(k, allday[k], dl[k]) for k in DAY_KEYS}
+        if whole:
+            share = {k: 1.0 for k in DAY_KEYS}
+        else:
+            elapsed = [h for h in range(24) if d0 + timedelta(hours=h) < ran_to]
+            inwin = {h for h in elapsed if o <= d0 + timedelta(hours=h) < c}
+            share = _cut_shares(per_hour.get(day, {}), elapsed, inwin, gaps["spend"],
+                                (hi - lo) / (ran_to - d0))
         for k in DAY_KEYS:
-            gap = _short(k, allday[k], dl[k])
-            tot[k] += ins[k] + gap * share
+            gap = gaps[k]
+            tot[k] += ins[k] + gap * share[k]
             if gap and k in ("spend", "clicks"):
                 if day not in patched:
                     patched.append(day)
@@ -1072,6 +1141,35 @@ def meta_range(opened, closed):
         "patched_days": patched,
         "estimated_days": estimated,
     }
+
+
+def _cut_shares(per_hour, elapsed, inwin, spend_gap, time_share):
+    """For a day the window cuts through: what fraction of each metric's hourly shortfall
+    belongs inside the window. Spread evenly by hours only as the last resort, because
+    this account's spend is anything but even (11-16: $363 before noon Central, $13 an
+    hour after it).
+
+      spend        the hours that read $0 (missing or zeroed buckets) when there are any,
+                   since that is where a shortfall comes from; else in proportion to spend
+      link clicks  in proportion to hourly all-clicks (Meta has zeroed hourly link clicks
+                   since 2026-11-15 but kept all-clicks), else to the repaired spend
+      forms        in proportion to the repaired spend
+    """
+    def frac(w):
+        tot = sum(w.get(h, 0) for h in elapsed)
+        return sum(w.get(h, 0) for h in inwin) / tot if tot > 0 else time_share
+
+    spend = {h: per_hour.get(h, {}).get("spend", 0) for h in elapsed}
+    dead = [h for h in elapsed if spend[h] <= 0]
+    sw = {h: 1.0 for h in dead} if (spend_gap and dead) else spend
+    sw_tot = sum(sw.get(h, 0) for h in elapsed)
+    fixed = {h: spend[h] + (spend_gap * sw.get(h, 0) / sw_tot if sw_tot else 0)
+             for h in elapsed}
+    allc = {h: per_hour.get(h, {}).get("all_clicks", 0) for h in elapsed}
+    s_share = frac(sw)
+    c_share = frac(allc) if sum(allc.values()) > 0 else frac(fixed)
+    r_share = frac(fixed)
+    return {"spend": s_share, "clicks": c_share, "form": r_share, "page": r_share}
 
 
 def meta_instant_range(opened, closed):

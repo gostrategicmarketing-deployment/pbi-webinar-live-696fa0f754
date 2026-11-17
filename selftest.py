@@ -22,8 +22,9 @@ TZ = pull.ACCOUNT_TZ
 FORM, PAGE = pull.LEAD_FORM_ACTION, pull.PAGE_OPTIN_ACTION
 
 
-def hour_row(day, hour, spend, clicks=0, form=0, page=0):
+def hour_row(day, hour, spend, clicks=0, form=0, page=0, all_clicks=0):
     return {"date_start": day, "spend": str(spend), "inline_link_clicks": str(clicks),
+            "clicks": str(all_clicks),
             "hourly_stats_aggregated_by_advertiser_time_zone": f"{hour:02d}:00:00 - {hour:02d}:59:59",
             "actions": [{"action_type": FORM, "value": str(form)},
                         {"action_type": PAGE, "value": str(page)}]}
@@ -52,6 +53,7 @@ def use(hourly, days):
 
 
 FAILS = []
+HOURLY_ROWS = pull.hourly_rows      # the real one, before use() swaps in fixtures
 
 
 def check(name, got, want):
@@ -164,9 +166,39 @@ def main():
     check("whole days: not an estimate", m["estimated_days"], [])
     check("whole days: flagged as patched", m["patched_days"], [A, B])
     m = pull.meta_range(at(A, 10), at(C, 0))                # A is cut at 10:00
-    # A: hours 10-20 real = 110, plus 14/24 of the $30 the hourly read dropped = 17.50
-    check("boundary day: split by hours", m["spend"], 110 + 30 * 14 / 24 + 240)
+    # A: hours 10-20 real = 110, and the $30 the hourly read dropped belongs to the three
+    # zeroed hours 21-23, all inside the window (was split 14/24 by time before 11-16)
+    check("boundary day: shortfall goes to the zeroed hours", m["spend"], 110 + 30 + 240)
     check("boundary day: says it is an estimate", m["estimated_days"], [A])
+
+    print("front-loaded cut day, hourly link clicks zeroed (2026-11-16)")
+    # $40/h with 20 all-clicks for 00-09, $5/h with 2 all-clicks for 10-23; link clicks
+    # 0 on every bucket, day row 120 link clicks. The week opens at 10:00 Pacific.
+    hrs = [hour_row(A, h, 40 if h < 10 else 5, 0, 0, 0, 20 if h < 10 else 2) for h in range(24)]
+    use(hrs, [day_row(A, 470, 120, 0)])
+    m = pull.meta_range(at(A, 10), at(B, 0))
+    check("cut day: spend is the hourly buckets, exact", m["spend"], 70.0)
+    check("cut day: link clicks follow all-clicks", m["clicks"], round(120 * 28 / 228))
+    m = pull.meta_range(at(A, 0), at(A, 10))
+    check("cut day, other side: spend", m["spend"], 400.0)
+
+    print("wide hourly read zeroed, one-day read complete: re-read that day")
+    wide = healthy_hours(A) + healthy_hours(B, zero_from=0)
+    reads = []
+    pull._HOURLY.clear()
+    pull._DAYROWS.clear()
+    real_read, real_days, real_hourly = pull._hourly_read, pull.campaign_day_rows, pull.hourly_rows
+    pull._hourly_read = lambda s, u: (reads.append((s, u)) or
+                                      (wide if s != u else healthy_hours(s)))
+    pull.campaign_day_rows = lambda s, u: [r for r in [day_row(A, 240, 120, 24),
+                                                       day_row(B, 240, 120, 24)]
+                                           if s <= r["date_start"] <= u]
+    pull.hourly_rows = HOURLY_ROWS
+    rows = pull.hourly_rows(A, B)
+    check("re-read only the short day", reads, [(A, B), (B, B)])
+    check("repaired day B hourly spend", sum(pull.num(r, "spend") for r in rows
+                                             if r["date_start"] == B), 240.0)
+    pull._hourly_read, pull.campaign_day_rows = real_read, real_days
 
     print("day-level zeroed (2026-10-21): hourly carries it")
     use(healthy_hours(A), [day_row(A, 0, 120, 24)])

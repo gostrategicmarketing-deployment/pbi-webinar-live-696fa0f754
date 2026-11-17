@@ -21,6 +21,7 @@ import html
 import json
 import shutil
 import subprocess
+from time import sleep
 import sys
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -160,7 +161,10 @@ def creative_file(url):
             # -L matters: a video ad's poster is served from facebook.com/ads/image/?d=...,
             # which 302s to the CDN. Without it every video silently lost its still and
             # the whole Best videos block rendered as empty tiles.
-            subprocess.run(["curl", "-sSL", "--fail", "--max-time", "25", "-o", str(raw), url],
+            # --retry: on 2026-11-16 five video posters failed once and showed "creative
+            # unavailable" although the same URLs downloaded fine a minute later.
+            subprocess.run(["curl", "-sSL", "--fail", "--max-time", "25", "--retry", "3",
+                            "--retry-all-errors", "-o", str(raw), url],
                            check=True, capture_output=True)
             with Image.open(raw) as im:
                 im = im.convert("RGB")
@@ -184,6 +188,13 @@ def creative_paths(cr_raw):
     urls = {ad_id: c.get("image_url") for ad_id, c in cr_raw.items()}
     with ThreadPoolExecutor(8) as ex:
         files = dict(zip(urls, ex.map(creative_file, urls.values())))
+    # Second pass, one at a time, for what failed. facebook.com/ads/image answers some of
+    # eight parallel poster requests with something that is not an image (2026-11-16:
+    # three to five video ads showed "creative unavailable" each build, every one of
+    # which downloaded fine on its own a minute later).
+    for ad_id in [a for a, f in files.items() if not f and urls[a]]:
+        sleep(0.5)
+        files[ad_id] = creative_file(urls[ad_id])
 
     CREATIVES.mkdir(exist_ok=True)
     wanted, out = set(), {}
@@ -567,8 +578,9 @@ def week_html(w, last=None):
     if w.get("estimated_days"):
         note += (' <span class="tflag tflag-warn">Estimate</span> Meta\'s hourly figures '
                  f'came back short for {day_list(w["estimated_days"])}, '
-                 'a day this cycle starts or ends partway through, so that day\'s spend and '
-                 'link clicks are split by the share of its hours inside the cycle.')
+                 'a day this cycle starts or ends partway through, so what they dropped '
+                 '(usually link clicks, which Meta stopped reporting by the hour on 15 November) '
+                 'is placed by that day\'s own hour-by-hour delivery, not by clock time.')
     elif w.get("patched_days"):
         note += (' Meta\'s hourly figures came back short for '
                  f'{day_list(w["patched_days"])}; those days sit wholly '
@@ -1013,7 +1025,8 @@ PAGE = """<!doctype html>
           are downloaded and kept with the page because Meta's image links are signed and expire.
           Nothing on this page is estimated or inferred, with one stated exception: when
           Meta's hourly figures come back short on a day a weekly cycle starts or ends
-          partway through, that day's spend is split by hours and the cycle says so.</li>
+          partway through, what they dropped is placed by that day's hour-by-hour delivery
+          and the cycle says so.</li>
       <li><b>Spend is read two ways.</b> Meta has returned zeroes for day-level spend
           (21 October 2026) and for hourly spend (from 9 PM Pacific on 14 November 2026)
           while answering normally, so every day is read from both and the larger figure

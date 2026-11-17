@@ -340,12 +340,16 @@
             parseInt(a[CFG.page_optin_action] || 0, 10)];
   }
 
-  function insights(level, since, until, extra) {
+  /** pull.py's insights(): `statuses` adds an ad.effective_status filter. Ad rows leave
+   *  out deleted and archived ads unless asked for them ($4,981.91 since launch, 11-16). */
+  function insights(level, since, until, extra, statuses) {
+    var filt = JSON.parse(filterJSON());
+    if (statuses) filt.push({ field: 'ad.effective_status', operator: 'IN', value: statuses });
     return graphAll('/' + ACT + '/insights', {
       level: level,
       fields: 'campaign_id,campaign_name,spend,impressions,clicks,actions,inline_link_clicks'
         + (extra || ''),
-      filtering: filterJSON(),
+      filtering: JSON.stringify(filt),
       time_range: JSON.stringify({ since: since, until: until }),
       limit: 500
     });
@@ -387,13 +391,61 @@
   function hourlyRows(since, until) {
     return graphAll('/' + ACT + '/insights', {
       level: 'account',
-      fields: 'spend,inline_link_clicks,actions',
+      fields: 'spend,inline_link_clicks,clicks,actions',
       breakdowns: 'hourly_stats_aggregated_by_advertiser_time_zone',
       filtering: filterJSON(),
       time_range: JSON.stringify({ since: since, until: until }),
       time_increment: 1,
       limit: 500
     });
+  }
+
+  /**
+   * pull.py's _repair_hourly(): a wide hourly read zeroes spend on recent days (measured
+   * 2026-11-16, every bucket from 21:00 on 11-14) while a one-day read of the same
+   * breakdown is complete. So each day the wide read under-reports is read again alone.
+   */
+  async function repairHourly(hourly, dayLevel, since, until) {
+    if (since === until) return hourly;
+    var hs = {};
+    hourly.forEach(function (r) { hs[r.date_start] = (hs[r.date_start] || 0) + fnum(r, 'spend'); });
+    var short = Object.keys(dayLevel).filter(function (d) {
+      return d >= since && d <= until && shortBy('spend', hs[d] || 0, dayLevel[d].spend);
+    }).sort();
+    if (!short.length) return hourly;
+    var fresh = await Promise.all(short.map(function (d) { return hourlyRows(d, d); }));
+    var fixed = {};
+    short.forEach(function (d, i) {
+      var t = fresh[i].reduce(function (a, r) { return a + fnum(r, 'spend'); }, 0);
+      if (t > (hs[d] || 0) + 0.005) fixed[d] = fresh[i];
+    });
+    var out = hourly.filter(function (r) { return !fixed[r.date_start]; });
+    Object.keys(fixed).sort().forEach(function (d) { out = out.concat(fixed[d]); });
+    return out;
+  }
+
+  /** pull.py's _cut_shares(): where a cut day's hourly shortfall most likely fell. */
+  function cutShares(perHour, elapsed, inwin, spendGap, timeShare) {
+    function frac(w) {
+      var tot = 0, ins = 0;
+      elapsed.forEach(function (h) { tot += w[h] || 0; if (inwin[h]) ins += w[h] || 0; });
+      return tot > 0 ? ins / tot : timeShare;
+    }
+    var spend = {}, dead = [], allc = {}, allcTot = 0;
+    elapsed.forEach(function (h) {
+      spend[h] = (perHour[h] || {}).spend || 0;
+      if (spend[h] <= 0) dead.push(h);
+      allc[h] = (perHour[h] || {}).all_clicks || 0;
+      allcTot += allc[h];
+    });
+    var sw = spend;
+    if (spendGap && dead.length) { sw = {}; dead.forEach(function (h) { sw[h] = 1; }); }
+    var swTot = 0;
+    elapsed.forEach(function (h) { swTot += sw[h] || 0; });
+    var fixedW = {};
+    elapsed.forEach(function (h) { fixedW[h] = spend[h] + (swTot ? spendGap * (sw[h] || 0) / swTot : 0); });
+    var r = frac(fixedW);
+    return { spend: frac(sw), clicks: allcTot > 0 ? frac(allc) : r, form: r, page: r };
   }
 
   var DAY_KEYS = ['spend', 'clicks', 'form', 'page'];
@@ -436,19 +488,23 @@
   /**
    * Spend, link clicks and instant forms between two instants: pull.py's meta_range().
    * Hourly buckets inside the window, plus whatever the day-level figure says the hourly
-   * read dropped: in full for a day wholly inside the window, by share of hours for a day
+   * read dropped: in full for a day wholly inside the window, by cutShares() for a day
    * the window cuts through (`estimated`).
    */
   function metaInstantRange(hourly, dayLevel, opened, closed) {
     var tz = CFG.account_tz, now = new Date();
     var since = ymd(tz, opened), until = ymd(tz, closed);
-    var inside = {}, whole = {}, hours = 0;
+    var inside = {}, whole = {}, hours = 0, perHour = {};
     hourly.forEach(function (r) {
       if (r.date_start < since || r.date_start > until) return;
       var bucket = r.hourly_stats_aggregated_by_advertiser_time_zone || '';
       var hour = parseInt(bucket.slice(0, 2), 10);
       if (isNaN(hour)) return;
       var f = rowFigures(r);
+      var pd = perHour[r.date_start] = perHour[r.date_start] || {};
+      var ph = pd[hour] = pd[hour] || { spend: 0, all_clicks: 0 };
+      ph.spend += f.spend;
+      ph.all_clicks += fnum(r, 'clicks');
       var all = whole[r.date_start] = whole[r.date_start] || zeroDay();
       DAY_KEYS.forEach(function (k) { all[k] += f[k]; });
       var p = r.date_start.split('-').map(Number);
@@ -471,12 +527,24 @@
       var lo = opened > d0 ? opened : d0, hi = closed < ranTo ? closed : ranTo;
       if (hi <= lo) return;
       var isWhole = opened <= d0 && closed.getTime() >= ranTo.getTime() - 6e5;
-      var share = isWhole ? 1 : (hi - lo) / (ranTo - d0);
       var ins = inside[day] || zeroDay(), all = whole[day] || zeroDay();
       var dl = dayLevel[day] || zeroDay();
+      var gaps = {};
+      DAY_KEYS.forEach(function (k) { gaps[k] = shortBy(k, all[k], dl[k]); });
+      var share = { spend: 1, clicks: 1, form: 1, page: 1 };
+      if (!isWhole) {
+        var elapsed = [], inwin = {};
+        for (var h = 0; h < 24; h++) {
+          var st = zoned(tz, p[0], p[1], p[2], h, 0);
+          if (st >= ranTo) continue;
+          elapsed.push(h);
+          if (st >= opened && st < closed) inwin[h] = 1;
+        }
+        share = cutShares(perHour[day] || {}, elapsed, inwin, gaps.spend, (hi - lo) / (ranTo - d0));
+      }
       DAY_KEYS.forEach(function (k) {
-        var gap = shortBy(k, all[k], dl[k]);
-        tot[k] += ins[k] + gap * share;
+        var gap = gaps[k];
+        tot[k] += ins[k] + gap * share[k];
         if (gap && !isWhole && (k === 'spend' || k === 'clicks')) estimated = true;
       });
     });
@@ -545,7 +613,12 @@
   async function pullWindow(key, since, until, campaignIds, dailyAll, hyDailyAll, say) {
     say('Reading ' + CFG.window_labels[key].toLowerCase() + ' from Meta');
 
-    var adRows = await insights('ad', since, until, ',adset_name,ad_id,ad_name');
+    var adReads = await Promise.all([
+      insights('ad', since, until, ',adset_name,ad_id,ad_name'),
+      insights('ad', since, until, ',adset_name,ad_id,ad_name', ['DELETED', 'ARCHIVED'])]);
+    var seenAd = {};
+    adReads[0].forEach(function (r) { seenAd[r.ad_id] = 1; });
+    var adRows = adReads[0].concat(adReads[1].filter(function (r) { return !seenAd[r.ad_id]; }));
     var ads = adRows.map(function (r) {
       var p = regParts(r);
       return Object.assign({
@@ -693,7 +766,8 @@
     // and Hyros has no day grouping, so each day is its own call.
     say('Reading the daily strip from Meta');
     var both = await Promise.all([hourlyRows(widest, today), metaDayLevel(widest, today)]);
-    var hourly = both[0], dayLevel = both[1];
+    var dayLevel = both[1];
+    var hourly = await repairHourly(both[0], dayLevel, widest, today);
     var dailyAll = metaDaily(hourly, dayLevel, widest, today);
 
     var dayCount = dayDiff(widest, today) + 1;
@@ -1218,7 +1292,7 @@
     pull: pullSnapshot,
     // The two pure functions that must match pull.py's daily() and meta_range().
     // selftest.py runs them in node against the same fixtures and compares.
-    _test: { metaDaily: metaDaily, metaInstantRange: metaInstantRange },
+    _test: { metaDaily: metaDaily, metaInstantRange: metaInstantRange, cutShares: cutShares },
     openKeyDialog: openKeyDialog,
     closeKeyDialog: closeKeyDialog,
     saveKeys: function (meta, hyros, ghl) {

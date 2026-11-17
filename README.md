@@ -15,6 +15,41 @@ Or double-click **`refresh.command`** in Finder. `build.py` needs Pillow, which 
 this folder's `.venv` (`.venv/bin/python build.py`); `serve.py` started through
 `.claude/launch.json` already runs on it, and `refresh.py` uses whichever Python started it.
 
+## 2026-11-16: week box overstated, last week understated, Since launch $4,982 short
+
+Phil: the dashboards "ain't right". At 6:11 PM CST the open week read $153.55 and 2
+registrations against today's $401.87 and 17 + 3. Three faults, all fixed in `pull.py`
+and mirrored in `live.js`:
+
+**1. The weekly boundary split Monday by clock time.** Meta's hourly breakdown read
+over SEVERAL days returns spend 0 on every bucket from 21:00 Pacific on 11-14 onward;
+the same breakdown asked for ONE day is complete (11-16: $432.06, equal to the day row).
+The 11-15 fix then put the missing day into the cycle by share of hours, which is wrong
+for a day whose spend is front-loaded: 11-16 spent $363 before noon Central and ~$13 an
+hour after. Result: this week **$197.62 shown for $105.94 delivered**, last week
+**$4,413.62 shown for $4,507.83** (both checked by summing one-day hourly reads).
+Now `_repair_hourly()` re-reads each short day on its own, and `_cut_shares()` places any
+remaining shortfall by that day's own hourly delivery: spend to the hours that read $0,
+link clicks by hourly all-clicks (Meta has returned hourly `inline_link_clicks` 0 on every
+bucket since 11-15, while all-clicks is intact), forms by spend. Clock time is the last
+resort. Link clicks on a cut day are therefore still an Estimate, and the box says so.
+
+**2. Since launch dropped deleted and archived ads.** Ad-level insights leave them out
+unless filtered for by `ad.effective_status IN [DELETED, ARCHIVED]`; 75 ads held exactly
+the $4,981.91 gap between the ad rows ($60,261.98) and the account ($65,243.89), so the
+Since-launch totals, Every ad and the rankings were short while the day strip and campaign
+table were right. Both reads are now made and merged by ad id; recon is back to drift
+($0.54, timing).
+
+**3. "creative unavailable" on 3-5 video cards per build.** `facebook.com/ads/image`
+answers some of eight parallel poster requests with something that is not an image;
+`build.py` now retries with curl and then makes a one-at-a-time second pass.
+
+**Not a bug:** only 2-3 GHL opt-ins after noon Central on 11-16. GHL itself has 2 webinar
+opt-ins carrying a webinar ad id after noon (location-wide submissions checked, no other
+form or funnel picks them up), Hyros 4, Meta pixel 2. Spend fell from ~$45/h to ~$13/h at
+10:00 Pacific, i.e. delivery dropped at the cycle boundary.
+
 ## 2026-11-15: wrong spend, slow refresh, 37 MB page, restyle
 
 Phil: "optimize this dashboard and figure out why it isn't working right", then "improve
